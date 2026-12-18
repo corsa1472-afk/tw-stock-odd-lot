@@ -6,6 +6,7 @@ from datetime import datetime, time as dt_time
 from zoneinfo import ZoneInfo
 import yfinance as yf
 import pandas as pd
+from firestore_store import load_json_state, save_json_state, is_cloud_run
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "sinopac_config.json")
@@ -102,32 +103,39 @@ class SinoPacConnector:
     def load_orders(self):
         self.orders = []
         self.trailing_orders = []
-        if os.path.exists(ORDERS_STORE_FILE):
-            try:
-                with open(ORDERS_STORE_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        self.orders = data.get("orders", [])
-                        self.trailing_orders = data.get("trailing_orders", [])
-                    else:
-                        self.orders = data
-                    print(f"SinoPac Mock: Loaded {len(self.orders)} orders from store.")
-            except Exception as e:
-                print(f"SinoPac Mock: Error loading orders store: {e}")
+        try:
+            data = load_json_state("orders_store", ORDERS_STORE_FILE, {"orders": [], "trailing_orders": []})
+            if isinstance(data, dict):
+                self.orders = data.get("orders", [])
+                self.trailing_orders = data.get("trailing_orders", [])
+            elif isinstance(data, list):
+                self.orders = data
+            fixed_symbol = False
+            for o in self.orders + self.trailing_orders:
+                if str(o.get("code", "")).strip() == "6179" and str(o.get("symbol", "")).upper() == "6179.TW":
+                    o["symbol"] = "6179.TWO"
+                    fixed_symbol = True
+            if fixed_symbol:
+                self.save_orders()
+                print("SinoPac Mock: Auto-healed 6179.TW -> 6179.TWO in orders store.")
+            print(f"SinoPac Mock: Loaded {len(self.orders)} orders from store.")
+        except Exception as e:
+            print(f"SinoPac Mock: Error loading orders store: {e}")
                 
     def save_orders(self):
         try:
-            os.makedirs(os.path.dirname(ORDERS_STORE_FILE), exist_ok=True)
             data_to_save = {
                 "orders": self.orders,
                 "trailing_orders": getattr(self, "trailing_orders", [])
             }
-            with open(ORDERS_STORE_FILE, "w", encoding="utf-8") as f:
-                json.dump(data_to_save, f, ensure_ascii=False, indent=2)
+            save_json_state("orders_store", ORDERS_STORE_FILE, data_to_save)
         except Exception as e:
             print(f"SinoPac Mock: Error saving orders store: {e}")
 
     def start_monitor_thread(self):
+        if is_cloud_run():
+            print("SinoPac Mock: Skipping background monitor thread on Cloud Run (on-demand quotes enabled).")
+            return
         if self.monitor_thread is None or not self.monitor_thread.is_alive():
             self.stop_monitor = False
             self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)

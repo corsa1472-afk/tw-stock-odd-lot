@@ -5,5 +5,4 @@ pandas
 requests
 beautifulsoup4
 lxml
-shioaji
-
+google-cloud-firestore

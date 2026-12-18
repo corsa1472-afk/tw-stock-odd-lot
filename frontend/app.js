@@ -184,10 +184,13 @@ let usStocksData = [];
 let enableUSFilter = false;
 let usScanTotal = 0;
 let usScanLastUpdated = "";
+let twScanLastUpdated = "";
+let twPopularLastUpdated = "";
 let usScanPotentialsCount = 0;
 let allUsStocks = [];
 let potentialStocksData = [];
 let currentMonitorsData = [];
+let currentUsMonitorsData = [];
 let currentTrailingData = [];
 let monitorSignalsData = {};
 let monitorSignalsLoading = false;
@@ -196,9 +199,9 @@ let activeTab = "tab-a"; // tab-a, tab-b, or tab-c
 let currentPricePerShare = 0;
 let oddLotInputSource = "amount";
 
-const APP_VERSION = "v1.6.56";
-const APP_REVISION_DATE = "260701";
-const APP_REVISION_TIME = "092940";
+const APP_VERSION = "v1.6.84";
+const APP_REVISION_DATE = "261218";
+const APP_REVISION_TIME = "100500";
 
 // Load lists from cloud storage
 async function loadStocksFromStorage() {
@@ -238,7 +241,8 @@ async function saveStocksToStorage(customStockList = null, customMonitorList = n
             };
         });
         
-        const monitorList = customMonitorList || currentMonitorsData;
+        const combinedMonitors = [...currentMonitorsData, ...currentUsMonitorsData];
+        const monitorList = customMonitorList || combinedMonitors;
         
         const response = await fetch(`${API_BASE}/lists`, {
             method: "POST",
@@ -616,21 +620,73 @@ function setupRiskControlLocks() {
     zone.classList.toggle("risk-locked", !unlocked);
     heading.setAttribute("data-tooltip", "點擊輸入密碼展開持股專區");
     heading.style.cursor = "pointer";
+
+    const modal = document.getElementById("holdings-password-modal");
+    const pwdInput = document.getElementById("holdings-password-input");
+    const cancelBtn = document.getElementById("holdings-password-cancel");
+    const confirmBtn = document.getElementById("holdings-password-confirm");
+
+    const closeModal = () => {
+        if (!modal) return;
+        modal.classList.add("hidden");
+        if (pwdInput) pwdInput.value = "";
+    };
+
+    const submitPassword = () => {
+        const password = pwdInput ? pwdInput.value : "";
+        if (password !== "193225") {
+            showToast("密碼錯誤", "danger");
+            if (pwdInput) {
+                pwdInput.value = "";
+                pwdInput.focus();
+            }
+            return;
+        }
+        zone.classList.remove("risk-locked");
+        sessionStorage.setItem("holdingsZoneUnlocked", "true");
+        closeModal();
+        showToast("持股專區已展開；三張卡片已同步開啟", "success");
+    };
+
+    if (cancelBtn) cancelBtn.addEventListener("click", closeModal);
+    if (confirmBtn) confirmBtn.addEventListener("click", submitPassword);
+    if (pwdInput) {
+        pwdInput.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                submitPassword();
+            } else if (e.key === "Escape") {
+                closeModal();
+            }
+        });
+    }
+    if (modal) {
+        modal.addEventListener("click", (e) => {
+            if (e.target === modal) closeModal();
+        });
+    }
+
     heading.addEventListener("click", () => {
         if (!zone.classList.contains("risk-locked")) {
             zone.classList.add("risk-locked");
             sessionStorage.removeItem("holdingsZoneUnlocked");
             return;
         }
-        const password = prompt("請輸入持股專區密碼：");
-        if (password === null) return;
-        if (password !== "193225") {
-            showToast("密碼錯誤", "danger");
-            return;
+        if (modal && pwdInput) {
+            modal.classList.remove("hidden");
+            pwdInput.value = "";
+            setTimeout(() => pwdInput.focus(), 30);
+        } else {
+            const password = prompt("請輸入持股專區密碼：");
+            if (password === null) return;
+            if (password !== "193225") {
+                showToast("密碼錯誤", "danger");
+                return;
+            }
+            zone.classList.remove("risk-locked");
+            sessionStorage.setItem("holdingsZoneUnlocked", "true");
+            showToast("持股專區已展開；三張卡片已同步開啟", "success");
         }
-        zone.classList.remove("risk-locked");
-        sessionStorage.setItem("holdingsZoneUnlocked", "true");
-        showToast("持股專區已展開；三張卡片已同步開啟", "success");
     });
 }
 
@@ -683,14 +739,40 @@ async function saveMonitorOrder(sortedOrders) {
     });
 }
 
-function moveOrderById(orderId, direction) {
-    const index = currentMonitorsData.findIndex(o => o.order_id === orderId);
+function moveOrderById(orderId, direction, market = "TW") {
+    let list = market === "US" ? [...currentUsMonitorsData] : [...currentMonitorsData];
+    let sorted = list.map((o, idx) => ({ ...o, idx })).sort((a, b) => {
+        const aIsBuy = a.action === "BUY";
+        const bIsBuy = b.action === "BUY";
+        if (aIsBuy !== bIsBuy) return aIsBuy ? -1 : 1;
+        return a.idx - b.idx;
+    });
+    
+    const index = sorted.findIndex(o => o.order_id === orderId);
     const target = index + direction;
-    if (index < 0 || target < 0 || target >= currentMonitorsData.length) return;
-    const next = [...currentMonitorsData];
-    [next[index], next[target]] = [next[target], next[index]];
-    currentMonitorsData = next;
-    saveMonitorOrder(next).then(fetchAndRenderMonitors).catch(() => showToast("排序儲存失敗", "danger"));
+    
+    if (index >= 0 && target >= 0 && target < sorted.length) {
+        if (sorted[index].action === sorted[target].action) {
+            const temp = sorted[index];
+            sorted[index] = sorted[target];
+            sorted[target] = temp;
+            
+            const newList = sorted.map(item => {
+                const { idx, ...raw } = item;
+                return raw;
+            });
+            
+            if (market === "US") {
+                currentUsMonitorsData = newList;
+                const combined = [...currentMonitorsData, ...newList];
+                saveMonitorOrder(combined).then(fetchAndRenderMonitors).catch(() => showToast("排序儲存失敗", "danger"));
+            } else {
+                currentMonitorsData = newList;
+                const combined = [...newList, ...currentUsMonitorsData];
+                saveMonitorOrder(combined).then(fetchAndRenderMonitors).catch(() => showToast("排序儲存失敗", "danger"));
+            }
+        }
+    }
 }
 
 async function handleAddManualInventory(market = "TW") {
@@ -827,12 +909,25 @@ document.addEventListener("DOMContentLoaded", async () => {
         });
     }
     
-    // Poll monitor statuses & background scan status every 5 seconds
+    // Visibility-aware, market-aware, scan-aware polling
     setInterval(() => {
-        fetchAndRenderMonitors();
-        pollScanStatus();
-        pollUSScanStatus();
+        if (document.hidden) return;
+        const now = Date.now();
+        const monitorInterval = (isMarketOpen("TW") || isMarketOpen("US")) ? 15000 : 60000;
+        if (now - lastMonitorPollAt >= monitorInterval) {
+            fetchAndRenderMonitors();
+        }
+        if (isScanRunning) pollScanStatus();
+        if (isUSScanRunning) pollUSScanStatus();
     }, 5000);
+
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) {
+            fetchAndRenderMonitors();
+            if (isScanRunning) pollScanStatus();
+            if (isUSScanRunning) pollUSScanStatus();
+        }
+    });
 });
 
 async function updateVisitStats(locTag = null) {
@@ -959,51 +1054,8 @@ function setupEventListeners() {
         usFileInput.addEventListener("change", handleUSTextFileSelect);
     }
 
-    const usStockCodeInput = document.getElementById("us-stock-code-input");
-    if (usStockCodeInput) {
-        usStockCodeInput.addEventListener("input", () => {
-            let val = usStockCodeInput.value.trim();
-            if (!val) return;
-            
-            const isTicker = /^[A-Za-z0-9.\-]{1,15}$/.test(val) && isNaN(val);
-            if (!isTicker && isNaN(val)) {
-                const foundStock = allUsStocks.find(s => s.name === val || s.name.toLowerCase().includes(val.toLowerCase()) || val.toLowerCase().includes(s.name.toLowerCase()));
-                if (foundStock) {
-                    val = foundStock.code;
-                }
-            }
-            
-            if (isTicker) {
-                val = val.toUpperCase();
-                const found = usStocksData.find(s => s.code === val);
-                if (found && validPrice(found.current_price) !== null) {
-                    selectStockRow(found, false);
-                }
-            }
-        });
-    }
-    stockCodeInput.addEventListener("input", () => {
-        let val = stockCodeInput.value.trim();
-        if (!val) return;
-        
-        const isTaiwanCode = /^\d{4,6}[A-Za-z]?$/.test(val);
-        if (!isTaiwanCode && isNaN(val)) {
-            const foundStock = allStocks.find(s => s.name === val || s.name.includes(val) || val.includes(s.name));
-            if (foundStock) {
-                val = foundStock.code;
-            }
-        }
-        
-        if (isTaiwanCode) {
-            val = val.toUpperCase();
-            stockCodeInput.value = val;
-            const found = currentStocksData.find(s => s.code === val)
-                || potentialStocksData.find(s => s.code === val);
-            if (found && validPrice(found.current_price) !== null) {
-                selectStockRow(found, false);
-            }
-        }
-    });
+    setupStockSearchAutocomplete();
+    setupUSStockSearchAutocomplete();
 
     // Refresh Popular stocks
     refreshPopularBtn.addEventListener("click", () => handleRefreshPopular());
@@ -1244,7 +1296,8 @@ async function fetchAndAnalyzeStocks(isManualRefresh = false, isSilent = false) 
     }
 
     try {
-        const res = await fetch(`${API_BASE}/stocks/analyze${isManualRefresh ? "?force=true" : ""}`);
+        const querySymbol = isManualRefresh ? "?force=true&" : "?";
+        const res = await fetch(`${API_BASE}/stocks/analyze${querySymbol}_=${Date.now()}`);
         if (!res.ok) throw new Error("Analysis failed");
         
         const data = await res.json();
@@ -1282,10 +1335,11 @@ async function fetchAndAnalyzeStocks(isManualRefresh = false, isSilent = false) 
         
         renderStockTable(filtered);
         
+        await pollScanStatus();
         // Update popular stocks update time
         const popularUpdateTimeEl = document.getElementById("popular-update-time");
-        if (popularUpdateTimeEl) {
-            popularUpdateTimeEl.innerText = `更新時間: ${new Date().toLocaleString()}`;
+        if (popularUpdateTimeEl && twPopularLastUpdated) {
+            popularUpdateTimeEl.innerText = `清單最後重刷: ${twPopularLastUpdated}`;
         }
         
         if (isManualRefresh) {
@@ -1330,7 +1384,7 @@ function updateUSStatusLabel() {
     if (!scanUsStatusLabel) return;
     
     let displayedCount = 0;
-    const lastUpdatedStr = usScanLastUpdated ? `<br>最後更新: ${usScanLastUpdated}` : '';
+    const lastUpdatedStr = usScanLastUpdated ? `<br>清單最後重刷: ${usScanLastUpdated}` : '';
     
     if (usStocksData && usStocksData.length > 0) {
         const usManualCount = usStocksData.filter(s => s.added_by === "manual" || s.added_by === "web" || s.added_by === "text").length;
@@ -1350,7 +1404,7 @@ function updateUSStatusLabel() {
             scanUsStatusLabel.innerHTML = `已載入最新緩存 (追蹤 ${displayedCount} 檔 / 掃描 ${usScanTotal} 檔 + 自選 ${usManualCount} 檔)${lastUpdatedStr}`;
         }
     } else {
-        scanUsStatusLabel.innerHTML = `已載入最新緩存 (美股資料載入中... / 掃描 ${usScanTotal} 檔)${lastUpdatedStr}`;
+        scanUsStatusLabel.innerHTML = `美股資料載入中... (掃描 ${usScanTotal} 檔)${lastUpdatedStr}`;
     }
     
     const usCriteriaSpans = document.getElementById("us-criteria-spans");
@@ -1423,7 +1477,8 @@ async function fetchAndAnalyzeUSStocks(isManualRefresh = false, isSilent = false
             </td></tr>`;
     }
     try {
-        const response = await fetch(`${API_BASE}/us-stocks/analyze${isManualRefresh ? "?force=true" : ""}`);
+        const querySymbol = isManualRefresh ? "?force=true&" : "?";
+        const response = await fetch(`${API_BASE}/us-stocks/analyze${querySymbol}_=${Date.now()}`);
         if (!response.ok) throw new Error("US analysis failed");
         const data = await response.json();
         data.sort((a, b) => {
@@ -1436,6 +1491,9 @@ async function fetchAndAnalyzeUSStocks(isManualRefresh = false, isSilent = false
             if (volumeDiff !== 0) return volumeDiff;
             return String(a.code).localeCompare(String(b.code));
         });
+        if (!isSilent) {
+            // Replaced new Date() with backend scan time which will be populated by pollUsScanStatus
+        }
         usStocksData = data;
         renderUSStockTable(data);
         // Removed redundant local labels
@@ -1999,9 +2057,9 @@ function renderTableError(msg) {
 }
 
 // Fetch Tab B (Potential) Stocks
-async function fetchPotentialStocks() {
+async function fetchPotentialStocks(isSilent = false) {
     try {
-        const res = await fetch(`${API_BASE}/stocks/potential`);
+        const res = await fetch(`${API_BASE}/stocks/potential?_=${Date.now()}`);
         if (!res.ok) throw new Error();
         const data = await res.json();
         
@@ -2030,7 +2088,16 @@ async function fetchPotentialStocks() {
         });
         
         potentialStocksData = filteredB;
+        if (!isSilent) {
+            // Replaced new Date() with backend scan time which will be populated by pollScanStatus
+        }
         renderPotentialTable(filteredB);
+        
+        // Update Tab B status label to reflect the time the list was fetched
+        const scanStatusLabel = document.getElementById("scan-status-label");
+        if (scanStatusLabel && scanStatusLabel.innerHTML.includes("已載入最新緩存") && twScanLastUpdated) {
+            scanStatusLabel.innerHTML = scanStatusLabel.innerHTML.replace(/<br>(清單)?最後(更新|重刷):.*?$/, '') + `<br>清單最後重刷: ${twScanLastUpdated}`;
+        }
         
         // Restore from localStorage if not already selected by Tab A
         if (!selectedStock) {
@@ -2183,7 +2250,7 @@ async function handleTriggerScan() {
 // Poll background scanner status
 async function pollScanStatus() {
     try {
-        const res = await fetch(`${API_BASE}/stocks/scan/status`);
+        const res = await fetch(`${API_BASE}/stocks/scan/status?_=${Date.now()}`);
         if (!res.ok) return;
         const status = await res.json();
         
@@ -2191,20 +2258,39 @@ async function pollScanStatus() {
             isScanRunning = true;
             scanBtn.disabled = true;
             scanBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> 掃描中...`;
-            scanStatusLabel.textContent = `掃描進度: ${status.progress} / ${status.total} 檔 (篩選出 ${potentialStocksData.length} 檔)`;
-            
             scanProgressBox.classList.remove("hidden");
-            const pct = status.total > 0 ? Math.round((status.progress / status.total) * 100) : 0;
-            scanProgressText.textContent = `${status.progress} / ${status.total} 檔 (${pct}%)`;
-            scanProgressBar.style.width = `${pct}%`;
+            
+            if (status.progress < 0) {
+                scanStatusLabel.textContent = `準備掃描中: 正在下載並解析全市場清單...`;
+                scanProgressText.textContent = `正在獲取最新股票代號...`;
+                scanProgressBar.style.width = `100%`;
+                scanProgressBar.style.backgroundColor = `var(--color-warning)`;
+            } else {
+                scanStatusLabel.textContent = `掃描進度: ${status.progress} / ${status.total} 檔 (篩選出 ${potentialStocksData.length} 檔)`;
+                const pct = status.total > 0 ? Math.round((status.progress / status.total) * 100) : 0;
+                scanProgressText.textContent = `${status.progress} / ${status.total} 檔 (${pct}%)`;
+                scanProgressBar.style.width = `${pct}%`;
+                scanProgressBar.style.backgroundColor = `var(--color-primary)`;
+            }
         } else {
             const wasActive = isScanRunning || !scanProgressBox.classList.contains("hidden");
             isScanRunning = false;
             scanBtn.disabled = false;
             scanBtn.innerHTML = `<i class="fa-solid fa-radar"></i> 重新掃描全市場`;
-            const lastUpdatedStr = status.last_updated ? `<br>最後更新: ${status.last_updated}` : '';
+            twScanLastUpdated = status.last_updated || "";
+            twPopularLastUpdated = status.popular_last_updated || "";
+            const lastUpdatedStr = twScanLastUpdated ? `<br>清單最後重刷: ${twScanLastUpdated}` : '';
             const totalScanned = status.total || 0;
-            scanStatusLabel.innerHTML = `已載入最新緩存 (篩選出 ${potentialStocksData.length} 檔 / 掃描 ${totalScanned} 檔)${lastUpdatedStr}`;
+            if (potentialStocksData.length > 0 || totalScanned > 0) {
+                scanStatusLabel.innerHTML = `已載入最新緩存 (篩選出 ${potentialStocksData.length} 檔 / 掃描 ${totalScanned} 檔)${lastUpdatedStr}`;
+            } else {
+                scanStatusLabel.innerHTML = `尚無掃描緩存${lastUpdatedStr}`;
+            }
+            
+            const popularUpdateTimeEl = document.getElementById("popular-update-time");
+            if (popularUpdateTimeEl && twPopularLastUpdated) {
+                popularUpdateTimeEl.innerText = `清單最後重刷: ${twPopularLastUpdated}`;
+            }
             scanProgressBox.classList.add("hidden");
             
             if (wasActive) {
@@ -2243,7 +2329,7 @@ async function pollUSScanStatus() {
     if (!scanUsBtn || !scanUsStatusLabel || !scanUsProgressBox) return;
     
     try {
-        const res = await fetch(`${API_BASE}/us-stocks/scan/status`);
+        const res = await fetch(`${API_BASE}/us-stocks/scan/status?_=${Date.now()}`);
         if (!res.ok) return;
         const status = await res.json();
         
@@ -2251,12 +2337,20 @@ async function pollUSScanStatus() {
             isUSScanRunning = true;
             scanUsBtn.disabled = true;
             scanUsBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> 掃描中...`;
-            scanUsStatusLabel.textContent = `掃描進度: ${status.progress} / ${status.total} 檔 (篩選出 ${status.potentials_count || 0} 檔)`;
-            
             scanUsProgressBox.classList.remove("hidden");
-            const pct = status.total > 0 ? Math.round((status.progress / status.total) * 100) : 0;
-            scanUsProgressText.textContent = `${status.progress} / ${status.total} 檔 (${pct}%)`;
-            scanUsProgressBar.style.width = `${pct}%`;
+            
+            if (status.progress < 0) {
+                scanUsStatusLabel.textContent = `準備掃描中: 正在下載並解析美股清單...`;
+                scanUsProgressText.textContent = `正在獲取最新股票代號...`;
+                scanUsProgressBar.style.width = `100%`;
+                scanUsProgressBar.style.backgroundColor = `var(--color-warning)`;
+            } else {
+                scanUsStatusLabel.textContent = `掃描進度: ${status.progress} / ${status.total} 檔 (篩選出 ${status.potentials_count || 0} 檔)`;
+                const pct = status.total > 0 ? Math.round((status.progress / status.total) * 100) : 0;
+                scanUsProgressText.textContent = `${status.progress} / ${status.total} 檔 (${pct}%)`;
+                scanUsProgressBar.style.width = `${pct}%`;
+                scanUsProgressBar.style.backgroundColor = `var(--color-primary)`;
+            }
         } else {
             const wasActive = isUSScanRunning || !scanUsProgressBox.classList.contains("hidden");
             isUSScanRunning = false;
@@ -2288,7 +2382,8 @@ async function handleRefreshPopular() {
         const response = await fetch(`${API_BASE}/stocks/refresh_popular`, { method: "POST" });
         if (response.ok) {
             showToast("成功更新熱門排行！已重新加載列表。", "success");
-            fetchAndAnalyzeStocks(false);
+            await fetchAndAnalyzeStocks(false);
+            await pollScanStatus();
         } else {
             showToast("重刷熱門股失敗", "danger");
         }
@@ -2513,9 +2608,14 @@ function updateTradingLightsAndLabels() {
     }
 }
 
+let isMarketTimerRunning = false;
+
 function startMarketHoursTimer() {
     if (marketHoursTimer) clearInterval(marketHoursTimer);
     marketHoursTimer = setInterval(async () => {
+        if (document.hidden || isMarketTimerRunning) return;
+        isMarketTimerRunning = true;
+        try {
         const twOpen = isMarketOpen("TW");
         const usOpen = isMarketOpen("US");
         const now = Date.now();
@@ -2524,7 +2624,7 @@ function startMarketHoursTimer() {
         if (twOpen) {
             try {
                 await fetchAndAnalyzeStocks(false, true);
-                await fetchPotentialStocks();
+                await fetchPotentialStocks(true);
             } catch (e) {
                 console.error("Auto refresh TW lists failed:", e);
             }
@@ -2570,6 +2670,9 @@ function startMarketHoursTimer() {
         
         // 4. Update the tab indicator lights and text labels
         updateTradingLightsAndLabels();
+        } finally {
+            isMarketTimerRunning = false;
+        }
     }, 15000);
 }
 
@@ -2702,7 +2805,13 @@ function updateCalculations() {
 
 // Fetch Chart Data and Initialize ECharts
 async function fetchAndDrawCharts(code, isSilent = false) {
-    if (!isSilent) {
+    const market = selectedStock?.market === "US" ? "US" : "TW";
+    const cacheKey = `${market}:${String(code).toUpperCase()}`;
+    const cacheTtl = isMarketOpen(market) ? 60000 : 600000;
+    const cachedEntry = chartDataCache.get(cacheKey);
+    const hasFreshCache = Boolean(cachedEntry && (Date.now() - cachedEntry.updatedAt < cacheTtl));
+
+    if (!isSilent && !hasFreshCache) {
         if (intradayChart) { intradayChart.dispose(); intradayChart = null; }
         if (prevIntradayChart) { prevIntradayChart.dispose(); prevIntradayChart = null; }
         if (klineChart) { klineChart.dispose(); klineChart = null; }
@@ -2724,28 +2833,32 @@ async function fetchAndDrawCharts(code, isSilent = false) {
     }
 
     try {
-        const market = selectedStock?.market === "US" ? "US" : "TW";
-        const cacheKey = `${market}:${String(code).toUpperCase()}`;
-        let response;
         let data;
-        response = await fetch(`${API_BASE}/stocks/${code}/chart-data${isMarketOpen(market) ? "?force=true" : ""}`);
-        if (!response.ok) throw new Error("Chart data fetch failed");
-        data = await response.json();
-        chartDataCache.set(cacheKey, {data, updatedAt: Date.now()});
+        if (hasFreshCache && !isSilent) {
+            data = cachedEntry.data;
+        } else {
+            const useForce = isSilent && isMarketOpen(market);
+            const response = await fetch(`${API_BASE}/stocks/${code}/chart-data${useForce ? "?force=true" : ""}`);
+            if (!response.ok) throw new Error("Chart data fetch failed");
+            data = await response.json();
+            chartDataCache.set(cacheKey, {data, updatedAt: Date.now()});
+        }
         const isUSChart = data.market === "US" || selectedStock?.market === "US";
         const latestKline = data.kline?.[data.kline.length - 1];
         const chartPrice = validPrice(getLatestIntradayPrice(data.intraday))
             || validPrice(latestKline?.close);
         const currentVal = validPrice(selectedStock?.current_price);
-        if ((currentVal === null || currentVal <= 0) && chartPrice !== null && selectedStock?.code === code) {
-            selectedStock.current_price = chartPrice;
-            currentPricePerShare = chartPrice;
-            updateCalcStockPrice(chartPrice, selectedStock?.reference_price, selectedStock?.code, selectedStock?.limit_up);
-            if (targetBuyPriceInput) {
-                targetBuyPriceInput.value = chartPrice.toFixed(2);
+        if (chartPrice !== null && selectedStock?.code === code) {
+            if (currentVal !== chartPrice) {
+                selectedStock.current_price = chartPrice;
+                currentPricePerShare = chartPrice;
+                updateCalcStockPrice(chartPrice, selectedStock?.reference_price, selectedStock?.code, selectedStock?.limit_up);
+                if (targetBuyPriceInput && (!targetBuyPriceInput.value || Number(targetBuyPriceInput.value) === currentVal)) {
+                    targetBuyPriceInput.value = chartPrice.toFixed(2);
+                }
+                localStorage.setItem("lastSelectedStock", JSON.stringify(selectedStock));
+                updateCalculations();
             }
-            localStorage.setItem("lastSelectedStock", JSON.stringify(selectedStock));
-            updateCalculations();
         }
         updateChartCardVisibility(data, isUSChart, false);
         
@@ -3777,7 +3890,7 @@ function renderKdChart(kdList) {
     const bestIdx40 = findBestIdx(40);
     
     const option = {
-        grid: { top: 15, bottom: 20, left: 35, right: 15 },
+        grid: { top: 15, bottom: 20, left: 35, right: 30, containLabel: true },
         tooltip: {
             trigger: "axis",
             confine: true,
@@ -3921,7 +4034,7 @@ function renderHourlyKlineChart(kdList) {
     const sma60Values = validKlineList.map(item => item.sma60);
     
     const option = {
-        grid: { left: 35, right: 15, top: 15, bottom: 20 },
+        grid: { left: 35, right: 30, top: 15, bottom: 20, containLabel: true },
         tooltip: {
             trigger: "axis",
             confine: true,
@@ -4033,7 +4146,7 @@ function renderInstitutionalChart(instList, isIntraday = false, intradayDate = "
     
     const option = {
         color: ["#6366f1", "#ec4899", "#f59e0b"],
-        grid: { top: 35, bottom: 25, left: 45, right: 15 },
+        grid: { top: 35, bottom: 25, left: 45, right: 30, containLabel: true },
         tooltip: {
             trigger: "axis",
             confine: true,
@@ -4170,7 +4283,7 @@ function renderChipConcentrationChart(instList, isIntraday = false, intradayDate
     const concentration = chartList.map(item => item.concentration);
     
     const option = {
-        grid: { top: 35, bottom: 25, left: 45, right: 15 },
+        grid: { top: 35, bottom: 25, left: 45, right: 30, containLabel: true },
         tooltip: {
             trigger: "axis",
             confine: true,
@@ -4262,7 +4375,7 @@ function renderMajorHolderChart(holderList) {
             itemHeight: 8,
             data: ["千張以上大戶", "10張以下散戶"]
         },
-        grid: {top: 38, bottom: 48, left: 48, right: 18},
+        grid: {top: 38, bottom: 48, left: 48, right: 30, containLabel: true},
         dataZoom: [
             {type: "inside", start: 0, end: 100},
             {type: "slider", height: 16, bottom: 4, borderColor: "transparent", fillerColor: "rgba(99,102,241,0.18)"}
@@ -4343,23 +4456,122 @@ function renderMajorHolderChart(holderList) {
 async function handleAddStock() {
     let code = stockCodeInput.value.trim();
     if (!code) return;
-    const isTaiwanCode = /^\d{4,6}[A-Za-z]?$/.test(code);
-    
-    // Check if code is non-numeric, meaning the user typed/selected a stock name
-    if (!isTaiwanCode && isNaN(code)) {
-        const found = allStocks.find(s => s.name === code || s.name.includes(code) || code.includes(s.name));
-        if (found) {
-            code = found.code;
-        } else {
-            showToast("找不到對應的股票名稱，請由下拉清單中點選或輸入代號", "danger");
-            return;
+    selectStockFromSearch(code);
+}
+
+let highlightedTWIndex = -1;
+let currentTWMatches = [];
+
+function searchTaiwanStocks(query) {
+    const q = String(query).trim().toLowerCase();
+    if (!q) return [];
+
+    const poolMap = new Map();
+    (allStocks || []).forEach(s => {
+        if (s && s.code) {
+            const c = String(s.code).toUpperCase();
+            poolMap.set(c, { code: c, name: s.name || "", symbol: s.symbol || `${c}.TW` });
+        }
+    });
+    (currentStocksData || []).forEach(s => {
+        if (s && s.code) {
+            const c = String(s.code).toUpperCase();
+            if (!poolMap.has(c)) {
+                poolMap.set(c, { code: c, name: s.name || "", symbol: s.symbol || `${c}.TW` });
+            }
+        }
+    });
+    (potentialStocksData || []).forEach(s => {
+        if (s && s.code) {
+            const c = String(s.code).toUpperCase();
+            if (!poolMap.has(c)) {
+                poolMap.set(c, { code: c, name: s.name || "", symbol: s.symbol || `${c}.TW` });
+            }
+        }
+    });
+
+    const pool = Array.from(poolMap.values());
+    const exact = [];
+    const startsWith = [];
+    const contains = [];
+
+    pool.forEach(s => {
+        const code = String(s.code).toLowerCase();
+        const name = String(s.name).toLowerCase();
+        const symbol = String(s.symbol).toLowerCase();
+
+        if (code === q || name === q) {
+            exact.push(s);
+        } else if (code.startsWith(q) || name.startsWith(q)) {
+            startsWith.push(s);
+        } else if (code.includes(q) || name.includes(q) || symbol.includes(q)) {
+            contains.push(s);
+        }
+    });
+
+    return [...exact, ...startsWith, ...contains].slice(0, 15);
+}
+
+async function selectStockFromSearch(code) {
+    let targetCode = String(code).trim();
+    if (!targetCode) return;
+
+    const input = document.getElementById("stock-code-input");
+    const dropdown = document.getElementById("stock-search-dropdown");
+    if (dropdown) dropdown.classList.add("hidden");
+
+    const isTaiwanCode = /^\d{4,6}[A-Za-z]?$/i.test(targetCode);
+    let foundInAll = null;
+    if (!isTaiwanCode && isNaN(targetCode)) {
+        foundInAll = (allStocks || []).find(s => s.name === targetCode || s.name.includes(targetCode) || targetCode.includes(s.name));
+        if (foundInAll) {
+            targetCode = foundInAll.code;
         }
     }
-    code = code.toUpperCase();
-    
-    addBtn.disabled = true;
-    addBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> 新增中...`;
-    
+    targetCode = targetCode.toUpperCase();
+    if (input) input.value = targetCode;
+
+    let stockInTabA = currentStocksData.find(s => s.code === targetCode);
+    if (!stockInTabA && foundInAll) {
+        stockInTabA = currentStocksData.find(s => s.code === foundInAll.code);
+    }
+
+    if (stockInTabA) {
+        if (activeTab !== "tab-a") {
+            switchTab("tab-a");
+        }
+        selectStockRow(stockInTabA, true);
+        setTimeout(() => {
+            const row = stockTableBody.querySelector(`tr[data-code="${stockInTabA.code}"]`);
+            if (row) {
+                row.scrollIntoView({ block: "center", behavior: "smooth" });
+                row.classList.add("highlight-pulse");
+                setTimeout(() => row.classList.remove("highlight-pulse"), 1500);
+            }
+        }, 100);
+        return;
+    }
+
+    let stockInTabB = potentialStocksData.find(s => s.code === targetCode);
+    if (stockInTabB) {
+        await handleAddStockCode(stockInTabB.code);
+        return;
+    }
+
+    await handleAddStockCode(targetCode);
+}
+
+async function handleAddStockCode(code) {
+    code = String(code).trim().toUpperCase();
+    const addBtn = document.getElementById("add-btn");
+    const input = document.getElementById("stock-code-input");
+    if (input) input.value = code;
+
+    if (addBtn) {
+        addBtn.disabled = true;
+        addBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> 新增中...`;
+    }
+
     try {
         const response = await fetch(`${API_BASE}/stocks`, {
             method: "POST",
@@ -4367,13 +4579,20 @@ async function handleAddStock() {
             body: JSON.stringify({ code: code, added_by: "manual" })
         });
         const resData = await response.json();
-        
+
         if (response.ok) {
-            showToast(`成功將 ${resData.name} (${resData.code}) 新增至追蹤清單！`, "success");
-            stockCodeInput.value = "";
+            if (resData.already_exists) {
+                showToast(`已切換至清單中的 ${resData.name} (${resData.code})`, "info");
+            } else {
+                showToast(`已成功切換並新增 ${resData.name} (${resData.code}) 至追蹤清單！`, "success");
+            }
             
-            // Construct local stub to immediately show in track list
-            const newStub = {
+            const existingInState = currentStocksData.find(s => s.code === resData.code);
+            if (existingInState) {
+                existingInState.added_by = resData.added_by || "manual";
+            }
+
+            const newStub = existingInState || {
                 code: resData.code,
                 symbol: resData.symbol,
                 name: resData.name,
@@ -4384,28 +4603,375 @@ async function handleAddStock() {
                 price_change_percent: null,
                 is_intraday: false
             };
-            
+
             if (!currentStocksData.some(s => s.code === resData.code)) {
                 currentStocksData.push(newStub);
             }
-            
-            // Refresh table locally
-            renderStockTable(currentStocksData);
-            
-            // Trigger silent background update for calculations
+
+            if (activeTab !== "tab-a") {
+                switchTab("tab-a");
+            }
+
+            const popularStocks = currentStocksData.filter(s => s.added_by === "popular" || !s.added_by);
+            const userStocks = currentStocksData.filter(s => s.added_by && s.added_by !== "popular");
+            const filteredPopular = popularStocks.filter(s => s.error ? false : (s.r_value !== null && s.r_value !== undefined && Number(s.r_value) >= 1.0));
+            const filtered = [...filteredPopular, ...userStocks];
+            renderStockTable(filtered);
+
             fetchAndAnalyzeStocks(false, true);
-            
-            // Select row immediately
             selectStockRow(newStub, true);
+
+            setTimeout(() => {
+                const row = stockTableBody.querySelector(`tr[data-code="${resData.code}"]`);
+                if (row) {
+                    row.scrollIntoView({ block: "center", behavior: "smooth" });
+                    row.classList.add("highlight-pulse");
+                    setTimeout(() => row.classList.remove("highlight-pulse"), 1500);
+                }
+            }, 100);
         } else {
             showToast(resData.detail || "無法新增此股票", "danger");
         }
     } catch (e) {
-        showToast("伺服器連線失敗，請稍後再試。", "danger");
+        console.error("Error adding stock:", e);
+        showToast("切換個股失敗", "danger");
     } finally {
-        addBtn.disabled = false;
-        addBtn.innerHTML = `<i class="fa-solid fa-plus"></i> 手動新增`;
+        if (addBtn) {
+            addBtn.disabled = false;
+            addBtn.innerHTML = `<i class="fa-solid fa-plus"></i> 手動新增`;
+        }
     }
+}
+
+function setupStockSearchAutocomplete() {
+    const input = document.getElementById("stock-code-input");
+    const dropdown = document.getElementById("stock-search-dropdown");
+    if (!input || !dropdown) return;
+
+    function renderDropdown(matches) {
+        currentTWMatches = matches;
+        highlightedTWIndex = -1;
+        if (matches.length === 0) {
+            dropdown.innerHTML = `<div style="padding: 10px 14px; color: var(--text-muted); font-size: 0.85rem; text-align: center;">未找到符合個股</div>`;
+            dropdown.classList.remove("hidden");
+            return;
+        }
+
+        dropdown.innerHTML = matches.map((s, idx) => {
+            const inTabA = currentStocksData.some(item => item.code === s.code);
+            const tagText = inTabA ? `<span class="item-status in-list"><i class="fa-solid fa-check"></i> 已在追蹤清單</span>` : `<span class="item-status">快選切換/新增</span>`;
+            return `
+                <div class="stock-search-item" data-index="${idx}" data-code="${s.code}">
+                    <div class="item-info">
+                        <span class="item-code">${s.code}</span>
+                        <span class="item-name">${s.name}</span>
+                    </div>
+                    ${tagText}
+                </div>
+            `;
+        }).join("");
+
+        dropdown.classList.remove("hidden");
+
+        dropdown.querySelectorAll(".stock-search-item").forEach(el => {
+            el.addEventListener("mousedown", (e) => {
+                e.preventDefault();
+                const code = el.dataset.code;
+                selectStockFromSearch(code);
+            });
+        });
+    }
+
+    function hideDropdown() {
+        dropdown.classList.add("hidden");
+        highlightedTWIndex = -1;
+    }
+
+    input.addEventListener("input", () => {
+        const query = input.value.trim();
+        if (!query) {
+            hideDropdown();
+            return;
+        }
+        const matches = searchTaiwanStocks(query);
+        renderDropdown(matches);
+
+        // Instant select if user typed code/name matching stock in track list
+        const exactMatch = matches.find(m => m.code.toLowerCase() === query.toLowerCase() || m.name.toLowerCase() === query.toLowerCase());
+        if (exactMatch) {
+            const inTrackList = currentStocksData.find(s => s.code === exactMatch.code);
+            if (inTrackList) {
+                selectStockRow(inTrackList, false);
+            }
+        }
+    });
+
+    input.addEventListener("focus", () => {
+        const query = input.value.trim();
+        if (query) {
+            const matches = searchTaiwanStocks(query);
+            renderDropdown(matches);
+        }
+    });
+
+    input.addEventListener("keydown", (e) => {
+        if (dropdown.classList.contains("hidden")) return;
+        const items = dropdown.querySelectorAll(".stock-search-item");
+        if (!items.length) return;
+
+        if (e.key === "ArrowDown") {
+            e.preventDefault();
+            highlightedTWIndex = (highlightedTWIndex + 1) % items.length;
+            updateSearchHighlight(items, highlightedTWIndex);
+        } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            highlightedTWIndex = (highlightedTWIndex - 1 + items.length) % items.length;
+            updateSearchHighlight(items, highlightedTWIndex);
+        } else if (e.key === "Enter") {
+            e.preventDefault();
+            if (highlightedTWIndex >= 0 && highlightedTWIndex < currentTWMatches.length) {
+                selectStockFromSearch(currentTWMatches[highlightedTWIndex].code);
+            } else if (currentTWMatches.length > 0) {
+                selectStockFromSearch(currentTWMatches[0].code);
+            }
+        } else if (e.key === "Escape") {
+            hideDropdown();
+        }
+    });
+
+    document.addEventListener("click", (e) => {
+        if (!input.contains(e.target) && !dropdown.contains(e.target)) {
+            hideDropdown();
+        }
+    });
+}
+
+function updateSearchHighlight(items, index) {
+    items.forEach((item, idx) => {
+        if (idx === index) {
+            item.classList.add("highlighted");
+            item.scrollIntoView({ block: "nearest" });
+        } else {
+            item.classList.remove("highlighted");
+        }
+    });
+}
+
+// US Stock Autocomplete Setup
+let highlightedUSIndex = -1;
+let currentUSMatches = [];
+
+function searchUSStocks(query) {
+    const q = String(query).trim().toLowerCase();
+    if (!q) return [];
+
+    const poolMap = new Map();
+    (allUsStocks || []).forEach(s => {
+        if (s && s.code) {
+            const c = String(s.code).toUpperCase();
+            poolMap.set(c, { code: c, name: s.name || s.name_zh || "", symbol: s.symbol || c });
+        }
+    });
+    (usStocksData || []).forEach(s => {
+        if (s && s.code) {
+            const c = String(s.code).toUpperCase();
+            if (!poolMap.has(c)) {
+                poolMap.set(c, { code: c, name: s.name || s.name_zh || "", symbol: s.symbol || c });
+            }
+        }
+    });
+
+    const pool = Array.from(poolMap.values());
+    const exact = [];
+    const startsWith = [];
+    const contains = [];
+
+    pool.forEach(s => {
+        const code = String(s.code).toLowerCase();
+        const name = String(s.name).toLowerCase();
+
+        if (code === q || name === q) {
+            exact.push(s);
+        } else if (code.startsWith(q) || name.startsWith(q)) {
+            startsWith.push(s);
+        } else if (code.includes(q) || name.includes(q)) {
+            contains.push(s);
+        }
+    });
+
+    return [...exact, ...startsWith, ...contains].slice(0, 15);
+}
+
+function selectUSStockFromSearch(code) {
+    code = String(code).trim().toUpperCase();
+    const input = document.getElementById("us-stock-code-input");
+    const dropdown = document.getElementById("us-stock-search-dropdown");
+    if (input) input.value = code;
+    if (dropdown) dropdown.classList.add("hidden");
+
+    let stockObj = usStocksData.find(s => s.code === code || s.name === code);
+    if (!stockObj) {
+        const found = (allUsStocks || []).find(s => s.code === code || s.name === code || s.name.toLowerCase() === code.toLowerCase());
+        if (found) {
+            stockObj = {
+                code: found.code,
+                symbol: found.symbol || found.code,
+                name: found.name || found.code,
+                name_zh: found.name_zh || "",
+                industry: found.industry || "",
+                market: "US",
+                current_price: null,
+                reference_price: null,
+                system_a_signal: false,
+                daily_trend_ok: false,
+                kd_under_50: false,
+                hourly_kd_ok: false,
+                golden_cross_count: 0
+            };
+        }
+    }
+
+    if (stockObj) {
+        if (activeTab !== "tab-c") {
+            switchTab("tab-c");
+        }
+        selectStockRow(stockObj, true);
+        setTimeout(() => {
+            const row = usStockTableBody.querySelector(`tr[data-code="${stockObj.code}"]`);
+            if (row) {
+                row.scrollIntoView({ block: "center", behavior: "smooth" });
+                row.classList.add("highlight-pulse");
+                setTimeout(() => row.classList.remove("highlight-pulse"), 1500);
+            }
+        }, 100);
+    } else {
+        handleAddUSStock();
+    }
+}
+
+function setupUSStockSearchAutocomplete() {
+    const input = document.getElementById("us-stock-code-input");
+    const dropdown = document.getElementById("us-stock-search-dropdown");
+    if (!input || !dropdown) return;
+
+    function renderDropdown(matches) {
+        const rawQuery = input ? input.value.trim().toUpperCase() : "";
+        if (rawQuery && /^[A-Z0-9.\-]{1,10}$/.test(rawQuery) && !matches.some(m => m.code === rawQuery)) {
+            matches = [...matches, {
+                code: rawQuery,
+                name: `點擊新增 / 分析美股 ${rawQuery}`,
+                symbol: rawQuery
+            }];
+        }
+
+        currentUSMatches = matches;
+        highlightedUSIndex = -1;
+        if (matches.length === 0) {
+            dropdown.innerHTML = `<div style="padding: 10px 14px; color: var(--text-muted); font-size: 0.85rem; text-align: center;">未找到符合美股</div>`;
+            dropdown.classList.remove("hidden");
+            return;
+        }
+
+        dropdown.innerHTML = matches.map((s, idx) => {
+            const inTabC = usStocksData.some(item => item.code === s.code);
+            const tagText = inTabC ? `<span class="item-status in-list"><i class="fa-solid fa-check"></i> 已在追蹤清單</span>` : `<span class="item-status">快選切換/新增</span>`;
+            return `
+                <div class="stock-search-item" data-index="${idx}" data-code="${s.code}">
+                    <div class="item-info">
+                        <span class="item-code">${s.code}</span>
+                        <span class="item-name">${s.name}</span>
+                    </div>
+                    ${tagText}
+                </div>
+            `;
+        }).join("");
+
+        dropdown.classList.remove("hidden");
+
+        dropdown.querySelectorAll(".stock-search-item").forEach(el => {
+            el.addEventListener("mousedown", (e) => {
+                e.preventDefault();
+                const code = el.dataset.code;
+                selectUSStockFromSearch(code);
+            });
+        });
+    }
+
+    function hideDropdown() {
+        dropdown.classList.add("hidden");
+        highlightedUSIndex = -1;
+    }
+
+    input.addEventListener("input", () => {
+        const query = input.value.trim();
+        if (!query) {
+            hideDropdown();
+            return;
+        }
+        const matches = searchUSStocks(query);
+        renderDropdown(matches);
+
+        // Instant auto-select & right-side analysis update if exact match found
+        const exactMatch = matches.find(m => m.code.toLowerCase() === query.toLowerCase() || m.name.toLowerCase() === query.toLowerCase());
+        if (exactMatch) {
+            const inList = usStocksData.find(s => s.code === exactMatch.code);
+            const stockToSelect = inList || {
+                code: exactMatch.code,
+                symbol: exactMatch.symbol || exactMatch.code,
+                name: exactMatch.name || exactMatch.code,
+                name_zh: exactMatch.name_zh || "",
+                industry: exactMatch.industry || "",
+                market: "US",
+                current_price: null,
+                reference_price: null,
+                system_a_signal: false,
+                daily_trend_ok: false,
+                kd_under_50: false,
+                hourly_kd_ok: false,
+                golden_cross_count: 0
+            };
+            selectStockRow(stockToSelect, false);
+        }
+    });
+
+    input.addEventListener("focus", () => {
+        const query = input.value.trim();
+        if (query) {
+            const matches = searchUSStocks(query);
+            renderDropdown(matches);
+        }
+    });
+
+    input.addEventListener("keydown", (e) => {
+        if (dropdown.classList.contains("hidden")) return;
+        const items = dropdown.querySelectorAll(".stock-search-item");
+        if (!items.length) return;
+
+        if (e.key === "ArrowDown") {
+            e.preventDefault();
+            highlightedUSIndex = (highlightedUSIndex + 1) % items.length;
+            updateSearchHighlight(items, highlightedUSIndex);
+        } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            highlightedUSIndex = (highlightedUSIndex - 1 + items.length) % items.length;
+            updateSearchHighlight(items, highlightedUSIndex);
+        } else if (e.key === "Enter") {
+            e.preventDefault();
+            if (highlightedUSIndex >= 0 && highlightedUSIndex < currentUSMatches.length) {
+                selectUSStockFromSearch(currentUSMatches[highlightedUSIndex].code);
+            } else if (currentUSMatches.length > 0) {
+                selectUSStockFromSearch(currentUSMatches[0].code);
+            }
+        } else if (e.key === "Escape") {
+            hideDropdown();
+        }
+    });
+
+    document.addEventListener("click", (e) => {
+        if (!input.contains(e.target) && !dropdown.contains(e.target)) {
+            hideDropdown();
+        }
+    });
 }
 
 // Text file importing is handled by handleTextFileSelect above
@@ -4440,19 +5006,69 @@ async function handleDeleteStock(code, name) {
 function renderMonitorSignal(code, action = "BUY") {
     const signal = monitorSignalsData[String(code)] || {};
     const active = signal.system_a_signal === true;
-    const label = active ? (action === "NOT_BUY" ? "可買入" : "可加碼") : "";
+    const label = active ? (action === "NOT_BUY" ? "可買入" : "可加碼") : "未符合";
     return `
         <div class="status-indicator monitor-signal" data-code="${code}" data-action="${action}" data-tooltip="${active ? label : "目前未符合進場條件"}">
             <span class="light-rect ${active ? "green" : "red"}"></span>
-            ${label ? `<span style="font-size:0.68rem;color:var(--color-danger);font-weight:700;">${label}</span>` : ""}
+            <span style="font-size:0.68rem;color:${active ? "var(--color-success, #34d399)" : "var(--text-muted)"};font-weight:${active ? "700" : "500"};">${label}</span>
         </div>`;
 }
 
+window.isDraggingOrder = false;
+window.twSortable = null;
+window.usSortable = null;
+
+function initSortable() {
+    if (typeof Sortable === 'undefined') return;
+    const commonOpts = {
+        animation: 150,
+        draggable: "tr[data-id]",
+        filter: 'button, input, a, i, .editable-price, .editable-qty, .editable-risk-price',
+        preventOnFilter: false,
+        onStart: function() {
+            window.isDraggingOrder = true;
+        },
+        onEnd: function(evt) {
+            window.isDraggingOrder = false;
+            if (evt.oldIndex !== evt.newIndex) {
+                const isUS = evt.from.id === "us-monitors-table-body";
+                updateMonitorsOrderFromDOM(isUS ? "US" : "TW");
+            }
+        }
+    };
+    const twBody = document.getElementById("monitors-table-body");
+    if (twBody && !window.twSortable) window.twSortable = new Sortable(twBody, commonOpts);
+    const usBody = document.getElementById("us-monitors-table-body");
+    if (usBody && !window.usSortable) window.usSortable = new Sortable(usBody, commonOpts);
+}
+
+function updateMonitorsOrderFromDOM(market) {
+    const tbody = document.getElementById(market === "US" ? "us-monitors-table-body" : "monitors-table-body");
+    if (!tbody) return;
+    const rows = Array.from(tbody.querySelectorAll("tr[data-id]"));
+    const newOrderIds = rows.map(r => r.dataset.id);
+    fetch(`${API_BASE}/sinopac/orders/reorder`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ order_ids: newOrderIds })
+    }).then(r => r.json()).then(res => {
+        if (res.success) fetchAndRenderMonitors();
+        else showToast("排序儲存失敗", "danger");
+    }).catch(e => showToast("排序儲存失敗", "danger"));
+}
+
+let isFetchingMonitors = false;
+let lastMonitorsSignature = "";
+let lastMonitorPollAt = 0;
+
 async function fetchAndRenderMonitors() {
+    if (window.isDraggingOrder || isFetchingMonitors) return;
+    isFetchingMonitors = true;
+    lastMonitorPollAt = Date.now();
     try {
         const [ordersRes, usOrdersRes] = await Promise.all([
-            fetch(`${API_BASE}/sinopac/orders?market=TW`),
-            fetch(`${API_BASE}/sinopac/orders?market=US`)
+            fetch(`${API_BASE}/sinopac/orders?market=TW&_=${Date.now()}`),
+            fetch(`${API_BASE}/sinopac/orders?market=US&_=${Date.now()}`)
         ]);
         
         if (!ordersRes.ok) return;
@@ -4478,8 +5094,13 @@ async function fetchAndRenderMonitors() {
                     monitorSignalsLoading = false;
                 });
         }
+
+        const sig = JSON.stringify({ orders, usOrders });
+        if (sig === lastMonitorsSignature) return;
+        lastMonitorsSignature = sig;
         
         currentMonitorsData = orders;
+        currentUsMonitorsData = usOrders;
         const monitoringCount = orders.filter(o => o.status === "MONITORING").length;
         if (monitorCountLabel) {
             monitorCountLabel.textContent = `共 ${monitoringCount} 檔監控中`;
@@ -4502,15 +5123,16 @@ async function fetchAndRenderMonitors() {
         }
         
         const sortedOrders = orders
+            .map((o, idx) => ({ ...o, idx }))
             .sort((a, b) => {
                 const aIsBuy = a.action === "BUY";
                 const bIsBuy = b.action === "BUY";
                 if (aIsBuy !== bIsBuy) return aIsBuy ? -1 : 1;
-                return String(a.code).localeCompare(
-                    String(b.code),
-                    "zh-Hant",
-                    { numeric: true, sensitivity: "base" }
-                );
+                return a.idx - b.idx;
+            })
+            .map(item => {
+                const { idx, ...raw } = item;
+                return raw;
             });
         currentMonitorsData = sortedOrders;
         monitorsTableBody.innerHTML = "";
@@ -4518,6 +5140,7 @@ async function fetchAndRenderMonitors() {
         sortedOrders.forEach((o, orderIndex) => {
             const tr = document.createElement("tr");
             tr.dataset.code = o.code;
+            tr.dataset.id = o.order_id;
             if (selectedStock?.code === o.code) tr.classList.add("selected");
             tr.style.cursor = "pointer";
             tr.addEventListener("click", (e) => {
@@ -4547,7 +5170,15 @@ async function fetchAndRenderMonitors() {
             
             const isActualBuy = o.action === "BUY";
             const safeName = cleanDisplayStockName(o.name);
-            const actionHtml = `<button class="delete-monitor-btn" data-id="${o.order_id}" data-name="${safeName}" data-code="${o.code}" data-tooltip="刪除紀錄"><i class="fa-regular fa-trash-can"></i></button>`;
+            const actionHtml = `
+                <div class="monitor-actions-container" style="display: inline-flex; align-items: center; gap: 4px;">
+                    <button class="delete-monitor-btn" data-id="${o.order_id}" data-name="${safeName}" data-code="${o.code}" data-tooltip="刪除紀錄"><i class="fa-regular fa-trash-can"></i></button>
+                    <div class="move-btns-column" style="display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 1px; height: 26px;">
+                        <button type="button" class="move-up-btn" data-id="${o.order_id}" style="background: transparent; border: none; padding: 0 4px; cursor: pointer; color: var(--text-muted); font-size: 8px; line-height: 1; height: 11px; display: flex; align-items: center; justify-content: center;" title="上移"><i class="fa-solid fa-chevron-up"></i></button>
+                        <button type="button" class="move-down-btn" data-id="${o.order_id}" style="background: transparent; border: none; padding: 0 4px; cursor: pointer; color: var(--text-muted); font-size: 8px; line-height: 1; height: 11px; display: flex; align-items: center; justify-content: center;" title="下移"><i class="fa-solid fa-chevron-down"></i></button>
+                    </div>
+                </div>
+            `;
                 
             const qtyText = o.lot_type === "ROUND" ? `${o.quantity / 1000} 張 (${o.quantity} 股)` : `${o.quantity} 股`;
             
@@ -4588,6 +5219,32 @@ async function fetchAndRenderMonitors() {
             
             const changeCellHtml = formatChangeCellWithLimit(change, percent, lastPrice, refPrice, o.code, o.limit_up);
 
+            const bPriceTW = Number(o.buy_price);
+            const lPriceTW = Number(lastPrice);
+            let twRoiHtml = "";
+            let twBuyColor = "var(--text-main)";
+            if (bPriceTW > 0 && lPriceTW > 0 && o.quantity > 0) {
+                const totalBuyCost = Math.round(bPriceTW * o.quantity);
+                const grossVal = lPriceTW * o.quantity;
+                const isEtf = String(o.code || "").startsWith("00");
+                const taxRate = isEtf ? 0.001 : 0.003;
+                const feeRate = 0.001425 * 0.6;
+                const sellFee = Math.round(grossVal * feeRate);
+                const sellTax = Math.round(grossVal * taxRate);
+                const netSellVal = Math.round(grossVal - sellFee - sellTax);
+                const netPnL = netSellVal - totalBuyCost;
+                const netRoi = totalBuyCost > 0 ? (netPnL / totalBuyCost) * 100 : 0.0;
+                const roiSign = netRoi >= 0 ? `+${netRoi.toFixed(2)}%` : `${netRoi.toFixed(2)}%`;
+                
+                if (lPriceTW > bPriceTW) {
+                    twBuyColor = "var(--color-danger)";
+                } else if (lPriceTW < bPriceTW) {
+                    twBuyColor = "var(--color-success)";
+                }
+                
+                twRoiHtml = `<span class="monitor-roi" title="試算淨報酬率 (現值扣除賣出手續費與證交稅)" style="font-size:0.72rem; font-weight:700; color:${twBuyColor}; margin-left:3px;">(${roiSign})</span>`;
+            }
+
             tr.innerHTML = `
                 <td>
                     <div style="display:flex; flex-direction:column; align-items:center; text-align:center; gap:2px; justify-content:center;">
@@ -4596,7 +5253,7 @@ async function fetchAndRenderMonitors() {
                         <button type="button" class="toggle-buy-btn" data-order-id="${o.order_id}" data-current-action="${o.action}" style="font-size:0.68rem; color:${buyStateColor}; font-weight:700; background:transparent; border:none; padding:0; cursor:pointer;">${buyStateText}</button>
                     </div>
                 </td>
-                <td><div class="monitor-buy-cell"><span class="editable-price" data-id="${o.order_id}" data-price="${o.buy_price}" title="點擊修改買入價">$${o.buy_price.toFixed(2)}</span><span class="editable-qty" data-id="${o.order_id}" data-price="${o.buy_price}" data-qty="${o.quantity}" data-type="${o.lot_type}" title="點擊修改數量">${qtyText}</span></div></td>
+                <td><div class="monitor-buy-cell"><div style="display:flex; align-items:center; gap:2px; flex-wrap:wrap;"><span class="editable-price" data-id="${o.order_id}" data-price="${o.buy_price}" title="點擊修改買入價" style="color: ${twBuyColor};">$${o.buy_price.toFixed(2)}</span>${twRoiHtml}</div><span class="editable-qty" data-id="${o.order_id}" data-price="${o.buy_price}" data-qty="${o.quantity}" data-type="${o.lot_type}" title="點擊修改數量">${qtyText}</span></div></td>
                 <td class="monitor-cost-cell">NT$ ${Math.round(Number(o.buy_price) * Number(o.quantity)).toLocaleString()}</td>
                 <td style="font-family:var(--font-outfit); font-weight:700;">
                     ${priceHtml}
@@ -4619,6 +5276,20 @@ async function fetchAndRenderMonitors() {
             const delBtn = tr.querySelector(".delete-monitor-btn");
             if (delBtn) {
                 delBtn.addEventListener("click", () => handleDeleteMonitor(o.order_id, o.name, o.code));
+            }
+            const moveUpBtn = tr.querySelector(".move-up-btn");
+            if (moveUpBtn) {
+                moveUpBtn.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    moveOrderById(o.order_id, -1, "TW");
+                });
+            }
+            const moveDownBtn = tr.querySelector(".move-down-btn");
+            if (moveDownBtn) {
+                moveDownBtn.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    moveOrderById(o.order_id, 1, "TW");
+                });
             }
 
             const toggleBtn = tr.querySelector(".toggle-buy-btn");
@@ -4654,9 +5325,74 @@ async function fetchAndRenderMonitors() {
             if (!nextOrder || nextOrder.action !== o.action) {
                 const groupOrders = sortedOrders.filter(item => item.action === o.action);
                 const subtotal = groupOrders.reduce((sum, item) => sum + Number(item.buy_price || 0) * Number(item.quantity || 0), 0);
+
+                let groupCost = 0;
+                let groupSellNet = 0;
+                groupOrders.forEach(item => {
+                    const bp = Number(item.buy_price || 0);
+                    const qty = Number(item.quantity || 0);
+                    const foundInList = currentStocksData.find(s => String(s.code).trim() === String(item.code).trim()) || 
+                                        potentialStocksData.find(s => String(s.code).trim() === String(item.code).trim());
+                    let lp = item.last_price || bp;
+                    if (foundInList && foundInList.current_price !== undefined && foundInList.current_price !== null && foundInList.current_price > 0) {
+                        lp = foundInList.current_price;
+                    }
+                    if (bp > 0 && qty > 0) {
+                        const totalBuyCost = Math.round(bp * qty);
+                        const grossVal = lp * qty;
+                        const isEtf = String(item.code || "").startsWith("00");
+                        const taxRate = isEtf ? 0.001 : 0.003;
+                        const feeRate = 0.001425 * 0.6;
+                        const sellFee = Math.round(grossVal * feeRate);
+                        const sellTax = Math.round(grossVal * taxRate);
+                        const netSellVal = Math.round(grossVal - sellFee - sellTax);
+
+                        groupCost += totalBuyCost;
+                        groupSellNet += netSellVal;
+                    }
+                });
+
+                const groupNetPnl = groupSellNet - groupCost;
+                const groupNetRoi = groupCost > 0 ? (groupNetPnl / groupCost) * 100 : 0.0;
+                
+                let groupRoiColor = "var(--text-main)";
+                if (groupNetPnl > 0) {
+                    groupRoiColor = "var(--color-danger)";
+                } else if (groupNetPnl < 0) {
+                    groupRoiColor = "var(--color-success)";
+                }
+
+                const pnlSign = groupNetPnl >= 0 ? `+${Math.round(groupNetPnl).toLocaleString()}` : `${Math.round(groupNetPnl).toLocaleString()}`;
+                const roiSign = groupNetRoi >= 0 ? `+${groupNetRoi.toFixed(2)}%` : `${groupNetRoi.toFixed(2)}%`;
+                const roiStatHtml = groupCost > 0 
+                    ? `<span title="未實現總損益 / 總淨報酬率 (現值扣除賣出手續費與證交稅)" style="font-weight:700; color:${groupRoiColor}; font-size:0.825rem;">NT$ ${pnlSign} (${roiSign})</span>`
+                    : `-`;
+
                 const subtotalRow = document.createElement("tr");
                 subtotalRow.className = `monitor-subtotal-row ${o.action === "BUY" ? "bought" : "pending"} tw`;
-                subtotalRow.innerHTML = `<td colspan="2">${o.action === "BUY" ? "已買入" : "未買入"}合計</td><td class="monitor-cost-cell"><strong>NT$ ${Math.round(subtotal).toLocaleString()}</strong></td><td colspan="6"></td>`;
+                
+                if (o.action === "BUY") {
+                    subtotalRow.innerHTML = `
+                        <td colspan="10" style="padding: 10px 14px;">
+                            <div style="display: flex; align-items: center; gap: 1.25rem; flex-wrap: wrap; font-size: 0.85rem; font-weight: 700; line-height: 1.5;">
+                                <span style="color: var(--color-danger); font-size: 0.9rem;"><i class="fa-solid fa-calculator" style="margin-right: 4px;"></i> 已買入合計</span>
+                                <span>總損益: <strong style="color: ${groupRoiColor};">NT$ ${pnlSign}</strong></span>
+                                <span>報酬率: <strong style="color: ${groupRoiColor};">${roiSign}</strong></span>
+                                <span>總現值: <strong style="color: var(--text-main);">NT$ ${Math.round(groupSellNet).toLocaleString()}</strong></span>
+                                <span>總付出成本: <strong style="color: var(--text-main);">NT$ ${Math.round(groupCost).toLocaleString()}</strong></span>
+                            </div>
+                        </td>
+                    `;
+                } else {
+                    subtotalRow.innerHTML = `
+                        <td colspan="10" style="padding: 10px 14px;">
+                            <div style="display: flex; align-items: center; gap: 1.25rem; flex-wrap: wrap; font-size: 0.85rem; font-weight: 700; line-height: 1.5;">
+                                <span style="color: var(--text-muted); font-size: 0.9rem;"><i class="fa-solid fa-list-check" style="margin-right: 4px;"></i> 未買入合計</span>
+                                <span>預計總成本: <strong style="color: var(--text-main);">NT$ ${Math.round(groupCost).toLocaleString()}</strong></span>
+                            </div>
+                        </td>
+                    `;
+                }
                 monitorsTableBody.appendChild(subtotalRow);
             }
         });
@@ -4675,8 +5411,9 @@ async function fetchAndRenderMonitors() {
                     return;
                 }
                 
-                const qtyEl = el.nextElementSibling;
-                const currentQty = parseInt(qtyEl.dataset.qty) || 0;
+                const buyCell = el.closest(".monitor-buy-cell");
+                const qtyEl = buyCell ? buyCell.querySelector(".editable-qty") : null;
+                const currentQty = qtyEl ? (parseInt(qtyEl.dataset.qty) || 0) : 0;
                 
                 await updateOrderPriceQty(orderId, newPrice, currentQty);
             });
@@ -4708,13 +5445,16 @@ async function fetchAndRenderMonitors() {
                     newQty = Math.floor(newQty);
                 }
                 
-                const currentPrice = parseFloat(el.previousElementSibling.dataset.price) || 0;
+                const buyCell = el.closest(".monitor-buy-cell");
+                const priceEl = buyCell ? buyCell.querySelector(".editable-price") : null;
+                const currentPrice = priceEl ? (parseFloat(priceEl.dataset.price) || 0) : 0;
                 
                 await updateOrderPriceQty(orderId, currentPrice, newQty);
             });
         });
 
         bindEditableRiskPrices(monitorsTableBody);
+        initSortable();
         
     } catch (e) {
         console.error("Failed to fetch monitors:", e);
@@ -4742,12 +5482,22 @@ function renderUSMonitors(orders) {
     }
     if (usMonitorCountLabel) usMonitorCountLabel.textContent = `共 ${orders.length} 檔`;
     usMonitorsTableBody.innerHTML = "";
-    orders.sort((a, b) => {
-        if ((a.action === "BUY") !== (b.action === "BUY")) return a.action === "BUY" ? -1 : 1;
-        return String(a.code).localeCompare(String(b.code));
-    }).forEach((o, orderIndex, sortedOrders) => {
+    const sortedOrders = orders
+        .map((o, idx) => ({ ...o, idx }))
+        .sort((a, b) => {
+            const aIsBuy = a.action === "BUY";
+            const bIsBuy = b.action === "BUY";
+            if (aIsBuy !== bIsBuy) return aIsBuy ? -1 : 1;
+            return a.idx - b.idx;
+        })
+        .map(item => {
+            const { idx, ...raw } = item;
+            return raw;
+        });
+    sortedOrders.forEach((o, orderIndex) => {
         const tr = document.createElement("tr");
         tr.dataset.code = o.code;
+        tr.dataset.id = o.order_id;
         if (selectedStock?.code === o.code) tr.classList.add("selected");
         const qtyText = `${Number(o.quantity).toLocaleString()} 股`;
         const risk = Number(o.buy_price) - Number(o.stop_loss_price);
@@ -4792,9 +5542,28 @@ function renderUSMonitors(orders) {
             
         const changeCellHtml = formatChangeCellWithLimit(change, percent, lastPrice, refPrice, o.code, o.limit_up);
 
+        const bPriceUS = Number(o.buy_price);
+        const lPriceUS = Number(lastPrice);
+        let usRoiHtml = "";
+        let usBuyColor = "var(--text-main)";
+        if (bPriceUS > 0 && lPriceUS > 0) {
+            const buyCost = bPriceUS * 1.0015;
+            const sellNet = lPriceUS * (1 - 0.0015 - 0.0000278);
+            const netRoi = ((sellNet - buyCost) / buyCost) * 100;
+            const roiSign = netRoi >= 0 ? `+${netRoi.toFixed(2)}%` : `${netRoi.toFixed(2)}%`;
+            
+            if (lPriceUS > bPriceUS) {
+                usBuyColor = "var(--color-danger)";
+            } else if (lPriceUS < bPriceUS) {
+                usBuyColor = "var(--color-success)";
+            }
+            
+            usRoiHtml = `<span class="monitor-roi" title="淨報酬率 (含美股複委託手續費0.15%與SEC交易稅)" style="font-size:0.72rem; font-weight:700; color:${usBuyColor}; margin-left:3px;">(${roiSign})</span>`;
+        }
+
         tr.innerHTML = `
             <td><strong data-tooltip="${nameTooltip}">${escapeHtmlText(o.name || o.code)}</strong><span class="monitor-code">${escapeHtmlText(o.code)}</span><button type="button" class="toggle-buy-btn" data-order-id="${o.order_id}" data-current-action="${o.action}" style="font-size:0.68rem;color:${buyStateColor};font-weight:700;background:transparent;border:none;padding:0;cursor:pointer;">${buyStateText}</button></td>
-            <td><div class="monitor-buy-cell"><span class="editable-price us-buy-price" data-id="${o.order_id}" data-price="${o.buy_price}">US$${Number(o.buy_price).toFixed(2)}</span><small class="editable-qty" data-id="${o.order_id}" data-price="${o.buy_price}" data-qty="${o.quantity}" data-type="ODD">${qtyText}</small></div></td>
+            <td><div class="monitor-buy-cell"><div style="display:flex; align-items:center; gap:2px; flex-wrap:wrap;"><span class="editable-price us-buy-price" data-id="${o.order_id}" data-price="${o.buy_price}" style="color: ${usBuyColor};">US$${Number(o.buy_price).toFixed(2)}</span>${usRoiHtml}</div><small class="editable-qty" data-id="${o.order_id}" data-price="${o.buy_price}" data-qty="${o.quantity}" data-type="ODD">${qtyText}</small></div></td>
             <td class="monitor-cost-cell">US$ ${Number(Number(o.buy_price) * Number(o.quantity)).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
             <td style="font-family:var(--font-outfit); font-weight:700;">${priceHtml}</td>
             ${changeCellHtml}
@@ -4802,8 +5571,24 @@ function renderUSMonitors(orders) {
             <td>${renderRiskLights(o)}</td>
             <td>${renderMonitorSignal(o.code, o.action)}</td>
             <td>${rValue}</td>
-            <td><button class="delete-monitor-btn" data-id="${o.order_id}" title="刪除"><i class="fa-regular fa-trash-can"></i></button></td>`;
+            <td class="actions-col">
+                <div class="monitor-actions-container" style="display: inline-flex; align-items: center; gap: 4px;">
+                    <button class="delete-monitor-btn" data-id="${o.order_id}" title="刪除"><i class="fa-regular fa-trash-can"></i></button>
+                    <div class="move-btns-column" style="display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 1px; height: 26px;">
+                        <button type="button" class="move-up-btn" data-id="${o.order_id}" style="background: transparent; border: none; padding: 0 4px; cursor: pointer; color: var(--text-muted); font-size: 8px; line-height: 1; height: 11px; display: flex; align-items: center; justify-content: center;" title="上移"><i class="fa-solid fa-chevron-up"></i></button>
+                        <button type="button" class="move-down-btn" data-id="${o.order_id}" style="background: transparent; border: none; padding: 0 4px; cursor: pointer; color: var(--text-muted); font-size: 8px; line-height: 1; height: 11px; display: flex; align-items: center; justify-content: center;" title="下移"><i class="fa-solid fa-chevron-down"></i></button>
+                    </div>
+                </div>
+            </td>`;
         tr.querySelector(".delete-monitor-btn").addEventListener("click", () => handleDeleteMonitor(o.order_id, o.name, o.code));
+        tr.querySelector(".move-up-btn").addEventListener("click", (e) => {
+            e.stopPropagation();
+            moveOrderById(o.order_id, -1, "US");
+        });
+        tr.querySelector(".move-down-btn").addEventListener("click", (e) => {
+            e.stopPropagation();
+            moveOrderById(o.order_id, 1, "US");
+        });
         tr.querySelector(".toggle-buy-btn").addEventListener("click", async e => {
             e.stopPropagation();
             const nextAction = o.action === "BUY" ? "NOT_BUY" : "BUY";
@@ -4824,9 +5609,60 @@ function renderUSMonitors(orders) {
         if (!nextOrder || nextOrder.action !== o.action) {
             const groupOrders = sortedOrders.filter(item => item.action === o.action);
             const subtotal = groupOrders.reduce((sum, item) => sum + Number(item.buy_price || 0) * Number(item.quantity || 0), 0);
+
+            let groupCost = 0;
+            let groupSellNet = 0;
+            groupOrders.forEach(item => {
+                const bp = Number(item.buy_price || 0);
+                const qty = Number(item.quantity || 0);
+                const lp = Number(item.last_price || bp);
+                if (bp > 0 && qty > 0) {
+                    groupCost += bp * qty * 1.0015;
+                    groupSellNet += lp * qty * (1 - 0.0015 - 0.0000278);
+                }
+            });
+
+            const groupNetPnl = groupSellNet - groupCost;
+            const groupNetRoi = groupCost > 0 ? (groupNetPnl / groupCost) * 100 : 0.0;
+
+            let groupRoiColor = "var(--text-main)";
+            if (groupNetPnl > 0) {
+                groupRoiColor = "var(--color-danger)";
+            } else if (groupNetPnl < 0) {
+                groupRoiColor = "var(--color-success)";
+            }
+
+            const pnlSign = groupNetPnl >= 0 ? `+${groupNetPnl.toFixed(2)}` : `${groupNetPnl.toFixed(2)}`;
+            const roiSign = groupNetRoi >= 0 ? `+${groupNetRoi.toFixed(2)}%` : `${groupNetRoi.toFixed(2)}%`;
+            const roiStatHtml = groupCost > 0 
+                ? `<span title="未實現總損益 / 總淨報酬率 (含美股複委託與SEC稅)" style="font-weight:700; color:${groupRoiColor}; font-size:0.825rem;">US$ ${pnlSign} (${roiSign})</span>`
+                : `-`;
+
             const subtotalRow = document.createElement("tr");
             subtotalRow.className = `monitor-subtotal-row ${o.action === "BUY" ? "bought" : "pending"} us`;
-            subtotalRow.innerHTML = `<td colspan="2">${o.action === "BUY" ? "已買入" : "未買入"}合計</td><td class="monitor-cost-cell"><strong>US$ ${subtotal.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</strong></td><td colspan="6"></td>`;
+
+            if (o.action === "BUY") {
+                subtotalRow.innerHTML = `
+                    <td colspan="10" style="padding: 10px 14px;">
+                        <div style="display: flex; align-items: center; gap: 1.25rem; flex-wrap: wrap; font-size: 0.85rem; font-weight: 700; line-height: 1.5;">
+                            <span style="color: var(--color-danger); font-size: 0.9rem;"><i class="fa-solid fa-calculator" style="margin-right: 4px;"></i> 已買入合計</span>
+                            <span>總損益: <strong style="color: ${groupRoiColor};">US$ ${pnlSign}</strong></span>
+                            <span>報酬率: <strong style="color: ${groupRoiColor};">${roiSign}</strong></span>
+                            <span>總現值: <strong style="color: var(--text-main);">US$ ${groupSellNet.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</strong></span>
+                            <span>總付出成本: <strong style="color: var(--text-main);">US$ ${groupCost.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</strong></span>
+                        </div>
+                    </td>
+                `;
+            } else {
+                subtotalRow.innerHTML = `
+                    <td colspan="10" style="padding: 10px 14px;">
+                        <div style="display: flex; align-items: center; gap: 1.25rem; flex-wrap: wrap; font-size: 0.85rem; font-weight: 700; line-height: 1.5;">
+                            <span style="color: var(--text-muted); font-size: 0.9rem;"><i class="fa-solid fa-list-check" style="margin-right: 4px;"></i> 未買入合計</span>
+                            <span>預計總成本: <strong style="color: var(--text-main);">US$ ${groupCost.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</strong></span>
+                        </div>
+                    </td>
+                `;
+            }
             usMonitorsTableBody.appendChild(subtotalRow);
         }
     });
@@ -4835,7 +5671,9 @@ function renderUSMonitors(orders) {
             e.stopPropagation();
             const value = parseFloat(prompt("請輸入新買入價（美元）：", Number(el.dataset.price).toFixed(2)));
             if (value > 0) {
-                const qty = Number(el.nextElementSibling.dataset.qty);
+                const buyCell = el.closest(".monitor-buy-cell");
+                const qtyEl = buyCell ? buyCell.querySelector(".editable-qty") : null;
+                const qty = qtyEl ? (Number(qtyEl.dataset.qty) || 0) : 0;
                 await updateOrderPriceQty(el.dataset.id, value, qty);
             }
         });
@@ -4845,7 +5683,9 @@ function renderUSMonitors(orders) {
             e.stopPropagation();
             const value = Math.floor(Number(prompt("請輸入新買入股數：", el.dataset.qty)));
             if (value > 0) {
-                const price = Number(el.previousElementSibling.dataset.price);
+                const buyCell = el.closest(".monitor-buy-cell");
+                const priceEl = buyCell ? buyCell.querySelector(".editable-price") : null;
+                const price = priceEl ? (Number(priceEl.dataset.price) || 0) : 0;
                 await updateOrderPriceQty(el.dataset.id, price, value);
             }
         });

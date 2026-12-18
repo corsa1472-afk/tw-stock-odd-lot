@@ -5,6 +5,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from fastapi import FastAPI, HTTPException, Request, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 from fastapi.staticfiles import StaticFiles
@@ -30,6 +31,7 @@ import datetime
 
 # Import SinoPac Connector (which is now our Mock yfinance-driven monitor)
 from shiopac_connector import SinoPacConnector
+from firestore_store import load_json_state, save_json_state, is_cloud_run
 
 app = FastAPI(title="Taiwan Stock Odd-Lot & Full Market Scanner API")
 
@@ -53,11 +55,16 @@ class HeadMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 app.add_middleware(HeadMiddleware)
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
-# Enable CORS for the local frontend
+# Enable CORS for the frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "https://tw-stock-quant.web.app",
+        "https://tw-stock-quant.firebaseapp.com",
+    ],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -122,7 +129,7 @@ def is_tw_market_open(now_tw=None):
     now_tw = now_tw or datetime.datetime.now(tz)
     return (
         now_tw.weekday() < 5
-        and datetime.time(8, 30) <= now_tw.time() < datetime.time(13, 30)
+        and datetime.time(9, 0) <= now_tw.time() < datetime.time(13, 30)
     )
 
 def is_us_market_open(now_utc=None):
@@ -254,6 +261,43 @@ def fetch_all_us_stocks():
     except Exception as e:
         print(f"Error fetching Nasdaq 100: {e}", flush=True)
         
+    # 3. Add popular US ETFs & Leveraged ETFs
+    popular_etfs = [
+        ("SSO", "ProShares Ultra S&P500"),
+        ("UPRO", "ProShares UltraPro S&P500"),
+        ("SOXL", "Direxion Daily Semiconductor Bull 3X"),
+        ("TQQQ", "ProShares UltraPro QQQ"),
+        ("SQQQ", "ProShares UltraPro Short QQQ"),
+        ("SPY", "SPDR S&P 500 ETF Trust"),
+        ("QQQ", "Invesco QQQ Trust"),
+        ("VOO", "Vanguard S&P 500 ETF"),
+        ("VTI", "Vanguard Total Stock Market ETF"),
+        ("VT", "Vanguard Total World Stock ETF"),
+        ("SCHD", "Schwab U.S. Dividend Equity ETF"),
+        ("JEPI", "JPMorgan Equity Premium Income ETF"),
+        ("JEPQ", "JPMorgan Nasdaq Equity Premium Income ETF"),
+        ("SOXX", "iShares Semiconductor ETF"),
+        ("SMH", "VanEck Semiconductor ETF"),
+        ("IWM", "iShares Russell 2000 ETF"),
+        ("TLT", "iShares 20+ Year Treasury Bond ETF"),
+        ("BIL", "SPDR 1-3 Month T-Bill ETF"),
+        ("LABU", "Direxion Daily Biotech Bull 3X"),
+        ("NUGT", "Direxion Daily Gold Miners Bull 2X"),
+        ("TNA", "Direxion Daily Small Cap Bull 3X"),
+        ("UVXY", "ProShares Ultra VIX Short-Term Futures"),
+        ("TSLL", "GraniteShares 2x Long TSLA Daily ETF")
+    ]
+    for symbol, name in popular_etfs:
+        if symbol not in seen_symbols:
+            stocks.append({
+                "code": symbol,
+                "symbol": symbol,
+                "name": name,
+                "market": "US",
+                "added_by": "scan"
+            })
+            seen_symbols.add(symbol)
+
     # Mega cap fallbacks if Wikipedia fails
     if len(stocks) < 50:
         fallback_symbols = [
@@ -326,7 +370,7 @@ def fetch_twse_realtime_quotes(stocks):
                 "https://mis.twse.com.tw/stock/api/getStockInfo.jsp",
                 params={"ex_ch": "|".join(batch), "json": "1", "delay": "0"},
                 headers=headers,
-                timeout=8,  # Reduced timeout to prevent long hangs
+                timeout=4,  # Reduced timeout to prevent long hangs
             )
             response.raise_for_status()
             return response.json().get("msgArray", [])
@@ -369,19 +413,23 @@ def fetch_twse_realtime_quotes(stocks):
                     # z is '-' during intraday auction; try best bid price first
                     bid_str = item.get("b", "")
                     if bid_str and bid_str != "-":
-                        first_bid = _twse_number(bid_str.split("_")[0])
-                        if first_bid and first_bid > 0:
-                            last = first_bid
+                        for bp in bid_str.split("_"):
+                            val = _twse_number(bp)
+                            if val and val > 0:
+                                last = val
+                                break
                 if last is None or last <= 0:
                     # Try best ask price (useful during limit-down)
                     ask_str = item.get("a", "")
                     if ask_str and ask_str != "-":
-                        first_ask = _twse_number(ask_str.split("_")[0])
-                        if first_ask and first_ask > 0:
-                            last = first_ask
+                        for ap in ask_str.split("_"):
+                            val = _twse_number(ap)
+                            if val and val > 0:
+                                last = val
+                                break
                 if last is None or last <= 0:
-                    # Try today's high price
-                    last = _twse_number(item.get("h"))
+                    # Try yesterday's close instead of today's high
+                    last = _twse_number(item.get("y"))
                 if last is None or last <= 0:
                     # Try today's open price
                     last = _twse_number(item.get("o"))
@@ -446,6 +494,9 @@ def fetch_fallback_quotes_from_yahoo(stocks):
                 ticker_df = df.dropna()
             else:
                 ticker_df = df[symbol].dropna() if symbol in df else pd.DataFrame()
+                
+            if not ticker_df.empty and "Volume" in ticker_df.columns:
+                ticker_df = ticker_df[ticker_df["Volume"] > 0]
                 
             if not ticker_df.empty:
                 last_row = ticker_df.iloc[-1]
@@ -968,6 +1019,7 @@ DISPOSITIONS_SW_FILE = os.path.join(DATA_DIR, "dispositions_sw.json")
 
 UNKNOWN_STOCK_NAME = "自訂股票"
 SPECIAL_STOCK_NAMES = {
+    "6213": "聯茂",
     "00981A": "主動統一台股增長",
     "00991A": "復華台灣未來50",
     "00403A": "主動統一台股升級50",
@@ -994,6 +1046,8 @@ def repair_mojibake(text):
     if not text:
         return ""
     value = str(text)
+    if any('\u4e00' <= char <= '\u9fff' for char in value):
+        return value
     mojibake_markers = ("Ã", "Â", "å", "æ", "ç", "è", "é", "ï", "ã", "ä", "º", "¿", "¤", "¥", "ª", "", "")
     # Some stored values were UTF-8 decoded as Latin-1 more than once
     # (for example "Ã¦Â..." -> "æ..." -> Chinese). Repair every valid layer.
@@ -1190,7 +1244,7 @@ def get_yahoo_tw_business_desc(symbol_or_code: str) -> str:
             if r.status_code == 200:
                 r.encoding = 'utf-8'
                 soup = BeautifulSoup(r.text, 'html.parser')
-                elem = soup.find(string=lambda x: x and '銝餉?蝬?璆剖?' in x)
+                elem = soup.find(string=lambda x: x and '主要經營業務' in x)
                 if elem:
                     p = elem.find_parent('div')
                     sibling_div = p.find('div') if p else None
@@ -1212,11 +1266,15 @@ us_market_scan_progress = 0
 us_market_scan_total = 0
 us_market_scan_active = False
 potential_us_stocks = []
+potential_us_stocks_last_updated = ""
 all_market_scan_progress = 0
 all_market_scan_total = 0
 all_market_scan_active = False
 potential_stocks = []
+potential_stocks_last_updated = ""
 monitor_signal_cache = {"updated_at": 0.0, "codes": "", "data": {}}
+monitor_signal_lock = threading.Lock()
+monitor_signal_refreshing = False
 
 class StockItem(BaseModel):
     code: str
@@ -1243,6 +1301,9 @@ class SinoPacSetupRequest(BaseModel):
     ca_path: Optional[str] = ""
     ca_password: Optional[str] = ""
     enabled: Optional[bool] = True
+
+class ReorderOrdersRequest(BaseModel):
+    order_ids: List[str]
 
 class PlaceOrderRequest(BaseModel):
     code: str
@@ -1585,7 +1646,7 @@ def fetch_all_tw_stocks():
     }
     
     stocks = []
-    # 1. Fetch TSE (銝?)
+    # 1. Fetch TSE (上市)
     try:
         url_tse = "https://isin.twse.com.tw/isin/C_public.jsp?strMode=2"
         res = requests.get(url_tse, headers=headers, timeout=10)
@@ -1606,7 +1667,7 @@ def fetch_all_tw_stocks():
                         market = tds[3].get_text().strip()
                         cfi = tds[5].get_text().strip()
                         
-                        if re.match(r'^\d{4}$', code) and market == "銝?" and cfi.startswith("ES"):
+                        if re.match(r'^\d{4}$', code) and market == "上市" and cfi.startswith("ES"):
                             stocks.append({
                                 "code": code,
                                 "name": name,
@@ -1616,7 +1677,7 @@ def fetch_all_tw_stocks():
     except Exception as e:
         print(f"Main API: Error fetching TSE stock list: {e}")
         
-    # 2. Fetch OTC (銝?)
+    # 2. Fetch OTC (上櫃)
     try:
         url_otc = "https://isin.twse.com.tw/isin/C_public.jsp?strMode=4"
         res = requests.get(url_otc, headers=headers, timeout=10)
@@ -1637,7 +1698,7 @@ def fetch_all_tw_stocks():
                         market = tds[3].get_text().strip()
                         cfi = tds[5].get_text().strip()
                         
-                        if re.match(r'^\d{4}$', code) and market == "銝?" and cfi.startswith("ES"):
+                        if re.match(r'^\d{4}$', code) and market == "上櫃" and cfi.startswith("ES"):
                             stocks.append({
                                 "code": code,
                                 "name": name,
@@ -1717,10 +1778,22 @@ def analyze_single_stock(stock):
         df_daily = df_daily.dropna(subset=["Open", "High", "Low", "Close"])
         has_today_data = not df_daily.empty and df_daily.index[-1].date() == market_date
         is_intraday = clock_intraday and has_today_data
-        live_close = float(df_daily["Close"].iloc[-1]) if not df_daily.empty else None
-        live_volume = float(df_daily["Volume"].iloc[-1]) if not df_daily.empty else 0
-        if is_intraday and not df_daily.empty and df_daily.index[-1].date() == market_date:
+        
+        extracted_live_close = float(df_daily["Close"].iloc[-1]) if not df_daily.empty else None
+        extracted_live_volume = float(df_daily["Volume"].iloc[-1]) if not df_daily.empty else 0
+        
+        should_remove_today = has_today_data and (clock_intraday or is_before_open)
+        if should_remove_today:
             df_daily = df_daily.iloc[:-1]
+            
+        historical_last_close = float(df_daily["Close"].iloc[-1]) if not df_daily.empty else None
+            
+        if is_before_open and not is_weekend:
+            live_close = historical_last_close
+            live_volume = 0
+        else:
+            live_close = extracted_live_close
+            live_volume = extracted_live_volume
         if df_daily.empty or len(df_daily) < 60:
             ref_price = None
             price_change = None
@@ -1915,39 +1988,32 @@ init_lists_file()
 def read_stock_list():
     init_lists_file()
     try:
-        with open(LISTS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            stocks = data.get("stockList", [])
-            changed = False
-            for s in stocks:
-                if "added_by" not in s:
-                    s["added_by"] = "popular"
-                    changed = True
-                resolved_name = resolve_stock_name(s.get("code"), s.get("name"))
-                if resolved_name != s.get("name"):
-                    s["name"] = resolved_name
-                    changed = True
-            if changed:
-                data["stockList"] = stocks
-                with open(LISTS_FILE, "w", encoding="utf-8") as output:
-                    json.dump(data, output, ensure_ascii=False, indent=2)
-            return stocks
+        data = load_json_state("lists", LISTS_FILE, {"stockList": [], "monitorList": []})
+        stocks = data.get("stockList", []) if isinstance(data, dict) else []
+        changed = False
+        for s in stocks:
+            if "added_by" not in s:
+                s["added_by"] = "popular"
+                changed = True
+            resolved_name = resolve_stock_name(s.get("code"), s.get("name"))
+            if resolved_name != s.get("name"):
+                s["name"] = resolved_name
+                changed = True
+        if changed:
+            data["stockList"] = stocks
+            save_json_state("lists", LISTS_FILE, data)
+        return stocks
     except Exception:
         return []
 
 def write_stock_list(stocks):
     init_lists_file()
     try:
-        existing = {"stockList": [], "monitorList": []}
-        if os.path.exists(LISTS_FILE):
-            try:
-                with open(LISTS_FILE, "r", encoding="utf-8") as f:
-                    existing = json.load(f)
-            except Exception:
-                pass
+        existing = load_json_state("lists", LISTS_FILE, {"stockList": [], "monitorList": []})
+        if not isinstance(existing, dict):
+            existing = {"stockList": [], "monitorList": []}
         existing["stockList"] = stocks
-        with open(LISTS_FILE, "w", encoding="utf-8") as f:
-            json.dump(existing, f, ensure_ascii=False, indent=2)
+        save_json_state("lists", LISTS_FILE, existing)
         if os.path.exists(TW_ANALYSIS_CACHE_FILE):
             try:
                 with open(TW_ANALYSIS_CACHE_FILE, "r", encoding="utf-8") as file:
@@ -1969,11 +2035,10 @@ def write_stock_list(stocks):
 
 def read_us_stock_list():
     os.makedirs(DATA_DIR, exist_ok=True)
-    if not os.path.exists(US_STOCKS_FILE):
+    if not os.path.exists(US_STOCKS_FILE) and not is_cloud_run():
         write_us_stock_list(DEFAULT_US_STOCKS)
     try:
-        with open(US_STOCKS_FILE, "r", encoding="utf-8") as file:
-            stocks = json.load(file)
+        stocks = load_json_state("us_stocks", US_STOCKS_FILE, list(DEFAULT_US_STOCKS))
         return stocks if stocks else list(DEFAULT_US_STOCKS)
     except Exception as error:
         print(f"Unable to load US stock list: {error}", flush=True)
@@ -1981,8 +2046,7 @@ def read_us_stock_list():
 
 def write_us_stock_list(stocks):
     os.makedirs(DATA_DIR, exist_ok=True)
-    with open(US_STOCKS_FILE, "w", encoding="utf-8") as file:
-        json.dump(stocks, file, ensure_ascii=False, indent=2)
+    save_json_state("us_stocks", US_STOCKS_FILE, stocks)
     if os.path.exists(US_ANALYSIS_CACHE_FILE):
         try:
             with open(US_ANALYSIS_CACHE_FILE, "r", encoding="utf-8") as file:
@@ -2039,42 +2103,71 @@ def write_analysis_cache(path, rows):
 
 # Potential Stocks Loader & background scanner
 def load_potential_stocks():
-    global potential_stocks
-    if os.path.exists(POTENTIAL_STOCKS_FILE):
-        try:
-            with open(POTENTIAL_STOCKS_FILE, "r", encoding="utf-8") as f:
-                potential_stocks = json.load(f)
-                for item in potential_stocks:
-                    item["name"] = resolve_stock_name(item.get("code"), item.get("name"))
-                    group_info = infer_tw_group(item.get("code"), item.get("name"), item.get("industry"))
-                    item["group_category"] = group_info["group_category"]
-                    item["concepts"] = group_info["concepts"]
-                save_potential_stocks()
-                print(f"Main API: Loaded {len(potential_stocks)} potential stocks from cache.", flush=True)
-        except Exception as e:
-            print(f"Main API: Error loading potential stocks cache: {e}", flush=True)
+    global potential_stocks, potential_stocks_last_updated
+    try:
+        raw = load_json_state("potential_stocks", POTENTIAL_STOCKS_FILE, [])
+        if isinstance(raw, dict):
+            potential_stocks = raw.get("items", []) if isinstance(raw.get("items"), list) else []
+            potential_stocks_last_updated = str(raw.get("updated_at") or "")
+        elif isinstance(raw, list):
+            potential_stocks = raw
+        else:
+            potential_stocks = []
+        for item in potential_stocks:
+            item["name"] = resolve_stock_name(item.get("code"), item.get("name"))
+            group_info = infer_tw_group(item.get("code"), item.get("name"), item.get("industry"))
+            item["group_category"] = group_info["group_category"]
+            item["concepts"] = group_info["concepts"]
+        print(f"Main API: Loaded {len(potential_stocks)} potential stocks from cache.", flush=True)
+    except Exception as e:
+        print(f"Main API: Error loading potential stocks cache: {e}", flush=True)
 
 def save_potential_stocks():
+    global potential_stocks_last_updated
     try:
+        tz_tw = datetime.timezone(datetime.timedelta(hours=8))
+        potential_stocks_last_updated = datetime.datetime.now(tz_tw).strftime('%Y-%m-%d %H:%M:%S')
         with open(POTENTIAL_STOCKS_FILE, "w", encoding="utf-8") as f:
             json.dump(potential_stocks, f, ensure_ascii=False, indent=2)
+        if is_cloud_run():
+            save_json_state(
+                "potential_stocks",
+                POTENTIAL_STOCKS_FILE,
+                {"updated_at": potential_stocks_last_updated, "items": potential_stocks},
+                write_local=False,
+            )
     except Exception as e:
         print(f"Main API: Error saving potential stocks cache: {e}", flush=True)
 
 def load_potential_us_stocks():
-    global potential_us_stocks
-    if os.path.exists(POTENTIAL_US_STOCKS_FILE):
-        try:
-            with open(POTENTIAL_US_STOCKS_FILE, "r", encoding="utf-8") as f:
-                potential_us_stocks = json.load(f)
-                print(f"Main API: Loaded {len(potential_us_stocks)} potential US stocks from cache.", flush=True)
-        except Exception as e:
-            print(f"Main API: Error loading potential US stocks cache: {e}", flush=True)
+    global potential_us_stocks, potential_us_stocks_last_updated
+    try:
+        raw = load_json_state("potential_us_stocks", POTENTIAL_US_STOCKS_FILE, [])
+        if isinstance(raw, dict):
+            potential_us_stocks = raw.get("items", []) if isinstance(raw.get("items"), list) else []
+            potential_us_stocks_last_updated = str(raw.get("updated_at") or "")
+        elif isinstance(raw, list):
+            potential_us_stocks = raw
+        else:
+            potential_us_stocks = []
+        print(f"Main API: Loaded {len(potential_us_stocks)} potential US stocks from cache.", flush=True)
+    except Exception as e:
+        print(f"Main API: Error loading potential US stocks cache: {e}", flush=True)
 
 def save_potential_us_stocks():
+    global potential_us_stocks_last_updated
     try:
+        tz_tw = datetime.timezone(datetime.timedelta(hours=8))
+        potential_us_stocks_last_updated = datetime.datetime.now(tz_tw).strftime('%Y-%m-%d %H:%M:%S')
         with open(POTENTIAL_US_STOCKS_FILE, "w", encoding="utf-8") as f:
             json.dump(potential_us_stocks, f, ensure_ascii=False, indent=2)
+        if is_cloud_run():
+            save_json_state(
+                "potential_us_stocks",
+                POTENTIAL_US_STOCKS_FILE,
+                {"updated_at": potential_us_stocks_last_updated, "items": potential_us_stocks},
+                write_local=False,
+            )
     except Exception as e:
         print(f"Main API: Error saving potential US stocks cache: {e}", flush=True)
 
@@ -2104,13 +2197,6 @@ def process_scanned_stock_data(stock_info, df_daily):
         if df_daily.empty or len(df_daily) < 60:
             return None
         
-        # Fetch industry (best-effort)
-        industry = stock_info.get("industry", "")
-        if not industry:
-            try:
-                industry = get_yahoo_tw_business_desc(ticker)
-            except Exception:
-                pass
         # 1. Liquidity Filter: Today's Volume > 500 lots (500,000 shares)
         today_volume = df_daily['Volume'].iloc[-1]
         if today_volume < 500000:
@@ -2187,7 +2273,9 @@ def process_scanned_stock_data(stock_info, df_daily):
         if not df_daily.empty:
             last_date_str = df_daily.index[-1].strftime("%Y-%m-%d")
             market_date = now_tw.strftime("%Y-%m-%d")
-            if last_date_str == market_date:
+            is_before_open = now_tw.weekday() < 5 and now_tw.time() < datetime.time(9, 0)
+            is_weekend = now_tw.weekday() >= 5
+            if last_date_str == market_date or is_before_open or is_weekend:
                 reference_price = float(df_daily['Close'].iloc[-2]) if len(df_daily) >= 2 else float(df_daily['Close'].iloc[-1])
             else:
                 reference_price = float(df_daily['Close'].iloc[-1])
@@ -2195,6 +2283,14 @@ def process_scanned_stock_data(stock_info, df_daily):
         price_change = round(latest_close - reference_price, 2)
         price_change_percent = round((price_change / reference_price) * 100, 2) if reference_price else 0.0
         
+        # Fetch industry (best-effort) only for stocks that passed all technical filters
+        industry = stock_info.get("industry", "")
+        if not industry:
+            try:
+                industry = get_yahoo_tw_business_desc(ticker)
+            except Exception:
+                pass
+
         disposition_info = disposition_cache.get(code, None)
         group_info = infer_tw_group(code, name, industry)
             
@@ -2347,7 +2443,9 @@ def process_scanned_us_stock_data(stock_info, df_daily):
         if not df_daily.empty:
             last_date_str = df_daily.index[-1].strftime("%Y-%m-%d")
             market_date = now_us.strftime("%Y-%m-%d")
-            if last_date_str == market_date:
+            is_before_open = now_us.weekday() < 5 and now_us.time() < datetime.time(9, 30)
+            is_weekend = now_us.weekday() >= 5
+            if last_date_str == market_date or is_before_open or is_weekend:
                 reference_price = float(df_daily['Close'].iloc[-2]) if len(df_daily) >= 2 else float(df_daily['Close'].iloc[-1])
             else:
                 reference_price = float(df_daily['Close'].iloc[-1])
@@ -2399,6 +2497,7 @@ def run_us_market_scan():
     if us_market_scan_active:
         return
     us_market_scan_active = True
+    us_market_scan_progress = -1
     
     def worker():
         global us_market_scan_progress, us_market_scan_total, us_market_scan_active, potential_us_stocks
@@ -2413,7 +2512,7 @@ def run_us_market_scan():
                 return
                 
             temp_potentials = []
-            chunk_size = 150
+            chunk_size = 40
             stock_chunks = [stocks[i:i + chunk_size] for i in range(0, len(stocks), chunk_size)]
             
             print(f"Background US Scanner: Divided {len(stocks)} stocks into {len(stock_chunks)} batches.", flush=True)
@@ -2427,12 +2526,12 @@ def run_us_market_scan():
                 except Exception as dl_err:
                     print(f"Background US Scanner: Failed batch {chunk_idx + 1}: {dl_err}", flush=True)
                     us_market_scan_progress += len(chunk)
-                    time.sleep(2)
+                    time.sleep(4)
                     continue
                 
                 if df.empty:
                     us_market_scan_progress += len(chunk)
-                    time.sleep(2)
+                    time.sleep(4)
                     continue
                 
                 for s in chunk:
@@ -2467,8 +2566,8 @@ def run_us_market_scan():
                     except Exception as parse_err:
                         continue
                 
-                # Add delay to prevent Yahoo rate-limiting
-                time.sleep(1.5)
+                # Add polite delay to prevent Yahoo rate-limiting
+                time.sleep(1.0)
             
             temp_potentials.sort(key=lambda x: x.get("volume_lots", 0), reverse=True)
             potential_us_stocks = temp_potentials
@@ -2526,6 +2625,9 @@ def run_us_market_scan():
             write_analysis_cache(US_ANALYSIS_CACHE_FILE, final_cache)
             print(f"Background US Scanner: Completed. Added {added_count} stocks to Watchlist.", flush=True)
         except Exception as e:
+            import traceback
+            with open("scan_us_error.log", "w", encoding="utf-8") as f:
+                f.write(traceback.format_exc())
             print(f"Background US Scanner: Error: {e}", flush=True)
         finally:
             us_market_scan_active = False
@@ -2537,6 +2639,7 @@ def run_all_market_scan():
     if all_market_scan_active:
         return
     all_market_scan_active = True
+    all_market_scan_progress = -1
     
     def worker():
         global all_market_scan_progress, all_market_scan_total, all_market_scan_active, potential_stocks
@@ -2552,8 +2655,8 @@ def run_all_market_scan():
                 
             temp_potentials = []
             
-            # Divide stocks into chunks of 150 to prevent rate limits and hangs
-            chunk_size = 150
+            # Divide stocks into chunks of 40 to balance speed and avoid Yahoo rate limits
+            chunk_size = 40
             stock_chunks = [stocks[i:i + chunk_size] for i in range(0, len(stocks), chunk_size)]
             
             print(f"Background Scanner: Divided {len(stocks)} stocks into {len(stock_chunks)} batches.", flush=True)
@@ -2567,13 +2670,13 @@ def run_all_market_scan():
                 except Exception as dl_err:
                     print(f"Background Scanner: Failed to download batch {chunk_idx + 1}: {dl_err}", flush=True)
                     all_market_scan_progress += len(chunk)
-                    time.sleep(2)
+                    time.sleep(4)
                     continue
                 
                 if df.empty:
                     print(f"Background Scanner: Empty data for batch {chunk_idx + 1}", flush=True)
                     all_market_scan_progress += len(chunk)
-                    time.sleep(2)
+                    time.sleep(4)
                     continue
                 
                 for s in chunk:
@@ -2581,7 +2684,7 @@ def run_all_market_scan():
                     sym = s["symbol"]
                     
                     try:
-                        # 瑼Ｘ閰脰蟡冽?衣Ⅱ撖血??冽銝??????葉
+                        # 檢查個股資料是否存在於下載的 MultiIndex DataFrame 中
                         df_sym = None
                         if isinstance(df.columns, pd.MultiIndex):
                             if ('Close', sym) in df.columns:
@@ -2593,7 +2696,7 @@ def run_all_market_scan():
                                     'Volume': df[('Volume', sym)]
                                 }).dropna(subset=['Close'])
                         else:
-                            # 憒?銝??桐?瑼??芣? Close 甈?
+                            # 如果下載的 DataFrame 不是 MultiIndex，則直接讀取 Close
                             if 'Close' in df.columns:
                                 df_sym = pd.DataFrame({
                                     'Open': df['Open'],
@@ -2614,8 +2717,8 @@ def run_all_market_scan():
                         print(f"Background Scanner: parse error for {sym}: {parse_err}", flush=True)
                         continue
                 
-                # Add delay to prevent Yahoo rate-limiting
-                time.sleep(1.5)
+                # Add polite delay to prevent Yahoo rate-limiting
+                time.sleep(1.0)
             
             # Sort potential stocks: highest volume first
             temp_potentials.sort(key=lambda x: x.get("volume_lots", 0), reverse=True)
@@ -2623,6 +2726,9 @@ def run_all_market_scan():
             save_potential_stocks()
             print(f"Background Scanner: Completed. Found {len(potential_stocks)} stocks passing filters.", flush=True)
         except Exception as e:
+            import traceback
+            with open("scan_error.log", "w", encoding="utf-8") as f:
+                f.write(traceback.format_exc())
             print(f"Background Scanner: Error: {e}", flush=True)
         finally:
             all_market_scan_active = False
@@ -2634,13 +2740,7 @@ VISITOR_STATS_FILE = os.path.join(DATA_DIR, "visitor_stats.json")
 ALL_STOCKS_FILE = os.path.join(DATA_DIR, "all_tw_stocks.json")
 
 def read_visitor_stats():
-    if os.path.exists(VISITOR_STATS_FILE):
-        try:
-            with open(VISITOR_STATS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {
+    default_stats = {
         "home": 0,
         "company": 0,
         "phone": 0,
@@ -2648,12 +2748,12 @@ def read_visitor_stats():
         "home_ip": "",
         "company_ip": ""
     }
+    stats = load_json_state("visitor_stats", VISITOR_STATS_FILE, default_stats)
+    return stats if isinstance(stats, dict) else default_stats
 
 def save_visitor_stats(stats):
     try:
-        os.makedirs(os.path.dirname(VISITOR_STATS_FILE), exist_ok=True)
-        with open(VISITOR_STATS_FILE, "w", encoding="utf-8") as f:
-            json.dump(stats, f, ensure_ascii=False, indent=2)
+        save_json_state("visitor_stats", VISITOR_STATS_FILE, stats)
     except Exception as e:
         print(f"Error saving visitor stats: {e}", flush=True)
 
@@ -2768,7 +2868,15 @@ def add_stock(req: AddStockRequest):
         code = input_val.upper()
         
     if any(str(s["code"]).upper() == code for s in stocks):
-        raise HTTPException(status_code=400, detail=f"{code} 已在台股追蹤清單")
+        existing = next(s for s in stocks if str(s["code"]).upper() == code)
+        if (not req.added_by or req.added_by != "popular") and existing.get("added_by") == "popular":
+            existing["added_by"] = req.added_by or "manual"
+            write_stock_list(stocks)
+        return {
+            **existing,
+            "name": format_stock_name(existing),
+            "already_exists": True
+        }
         
     symbol = f"{code}.TW"
     if name == "":
@@ -2900,7 +3008,18 @@ def do_tw_analysis():
             if prev_high is not None and risk > 0:
                 row["r_value"] = round((prev_high - price) / risk, 2)
             
-            ref_price = quote.get("reference") or row.get("reference_price")
+            import datetime
+            tz = datetime.timezone(datetime.timedelta(hours=8))
+            is_before_open = (
+                datetime.datetime.now(tz).weekday() < 5
+                and datetime.datetime.now(tz).time() < datetime.time(9, 0)
+            )
+            
+            if is_before_open:
+                ref_price = row.get("reference_price")
+            else:
+                ref_price = quote.get("reference") or row.get("reference_price")
+                
             if ref_price:
                 row["reference_price"] = ref_price
                 row["price_change"] = round(price - ref_price, 2)
@@ -3072,7 +3191,7 @@ def overlay_realtime_quotes(stocks, cached_data, market_open):
 
 @app.get("/api/stocks/analyze")
 def analyze_stocks(background_tasks: BackgroundTasks, force: bool = False):
-    # Check if we have any cached data at all (expired or not)
+    stocks = read_stock_list()
     cached_data = None
     cache_exists = os.path.exists(TW_ANALYSIS_CACHE_FILE)
     
@@ -3083,12 +3202,9 @@ def analyze_stocks(background_tasks: BackgroundTasks, force: bool = False):
         except Exception:
             pass
 
-    # If force is True, or if we don't have any cache at all, we must run it synchronously
     if force or not cached_data:
         return do_tw_analysis()
 
-    # Otherwise (force=False and we have some cached data):
-    # Check if the cache is expired
     mtime = os.path.getmtime(TW_ANALYSIS_CACHE_FILE)
     market_open = is_tw_market_open()
     expired = False
@@ -3100,12 +3216,10 @@ def analyze_stocks(background_tasks: BackgroundTasks, force: bool = False):
         if mtime < last_close.timestamp():
             expired = True
 
-    # If it is expired, trigger background update
     if expired and "TW" not in active_scans:
         background_tasks.add_task(run_tw_analysis_in_background)
         
-    # Return the cached data immediately to guarantee instant page load.
-    return cached_data
+    return overlay_realtime_quotes(stocks, cached_data, market_open)
 
 @app.get("/api/us-stocks/analyze")
 def analyze_us_stocks(background_tasks: BackgroundTasks, force: bool = False):
@@ -3315,8 +3429,44 @@ def get_potential_stocks(realtime: bool = True):
         print(f"Error overlaying real-time quotes for potential stocks: {e}", flush=True)
         return cleaned
 
+def _refresh_monitor_signals(items_by_code, codes_key):
+    global monitor_signal_refreshing
+    try:
+        results = {}
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            futures = {
+                executor.submit(analyze_single_stock, item): code
+                for code, item in items_by_code.items()
+            }
+            for future, code in futures.items():
+                try:
+                    analysis = future.result()
+                    results[code] = {
+                        "system_a_signal": bool(analysis.get("system_a_signal")),
+                        "daily_trend_ok": bool(analysis.get("daily_trend_ok")),
+                        "hourly_kd_ok": bool(analysis.get("hourly_kd_ok")),
+                        "golden_cross_count": analysis.get("golden_cross_count", 0),
+                        "error": analysis.get("error"),
+                    }
+                except Exception as error:
+                    results[code] = {"system_a_signal": False, "error": str(error)}
+
+        cleaned_results = clean_nan(results)
+        with monitor_signal_lock:
+            monitor_signal_cache.update({
+                "updated_at": time.time(),
+                "codes": codes_key,
+                "data": cleaned_results,
+            })
+        return cleaned_results
+    finally:
+        with monitor_signal_lock:
+            monitor_signal_refreshing = False
+
+
 @app.get("/api/stocks/monitor-signals")
 def get_monitor_signals():
+    global monitor_signal_refreshing
     connector = SinoPacConnector.get_instance()
     items_by_code = {}
     for order in connector.orders + getattr(connector, "trailing_orders", []):
@@ -3331,40 +3481,32 @@ def get_monitor_signals():
 
     codes_key = ",".join(sorted(items_by_code))
     now = time.time()
-    if (
-        monitor_signal_cache["codes"] == codes_key
-        and now - monitor_signal_cache["updated_at"] < 300
-    ):
-        return monitor_signal_cache["data"]
+    with monitor_signal_lock:
+        cached_data = monitor_signal_cache.get("data") or {}
+        is_fresh = (
+            monitor_signal_cache["codes"] == codes_key
+            and now - monitor_signal_cache["updated_at"] < 300
+        )
+        if is_fresh:
+            return cached_data
+        if cached_data:
+            if not monitor_signal_refreshing:
+                monitor_signal_refreshing = True
+                threading.Thread(
+                    target=_refresh_monitor_signals,
+                    args=(items_by_code, codes_key),
+                    daemon=True,
+                ).start()
+            return cached_data
+        monitor_signal_refreshing = True
 
-    results = {}
-    with ThreadPoolExecutor(max_workers=6) as executor:
-        futures = {
-            executor.submit(analyze_single_stock, item): code
-            for code, item in items_by_code.items()
-        }
-        for future, code in futures.items():
-            try:
-                analysis = future.result()
-                results[code] = {
-                    "system_a_signal": bool(analysis.get("system_a_signal")),
-                    "daily_trend_ok": bool(analysis.get("daily_trend_ok")),
-                    "hourly_kd_ok": bool(analysis.get("hourly_kd_ok")),
-                    "golden_cross_count": analysis.get("golden_cross_count", 0),
-                    "error": analysis.get("error"),
-                }
-            except Exception as error:
-                results[code] = {"system_a_signal": False, "error": str(error)}
-
-    monitor_signal_cache.update({
-        "updated_at": now,
-        "codes": codes_key,
-        "data": results,
-    })
-    return clean_nan(results)
+    return _refresh_monitor_signals(items_by_code, codes_key)
 
 @app.get("/api/all_us_stocks")
 def get_all_us_stocks():
+    global cached_all_us_stocks
+    if not cached_all_us_stocks:
+        cached_all_us_stocks = fetch_all_us_stocks()
     return cached_all_us_stocks
 
 @app.post("/api/us-stocks/scan")
@@ -3376,13 +3518,14 @@ def trigger_us_market_scan():
 
 @app.get("/api/us-stocks/scan/status")
 def get_us_scan_status():
-    last_updated = ""
-    if os.path.exists(US_ANALYSIS_CACHE_FILE):
-        try:
-            mtime = os.path.getmtime(US_ANALYSIS_CACHE_FILE)
-            last_updated = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(mtime))
-        except Exception:
-            pass
+    last_updated = potential_us_stocks_last_updated
+    if not last_updated:
+        m1 = os.path.getmtime(POTENTIAL_US_STOCKS_FILE) if os.path.exists(POTENTIAL_US_STOCKS_FILE) else 0
+        if m1 > 0:
+            try:
+                last_updated = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(m1))
+            except Exception:
+                pass
             
     total_count = us_market_scan_total
     if total_count == 0:
@@ -3405,11 +3548,20 @@ def trigger_all_market_scan():
 
 @app.get("/api/stocks/scan/status")
 def get_scan_status():
-    last_updated = ""
-    if os.path.exists(POTENTIAL_STOCKS_FILE):
+    last_updated = potential_stocks_last_updated
+    if not last_updated:
+        m1 = os.path.getmtime(POTENTIAL_STOCKS_FILE) if os.path.exists(POTENTIAL_STOCKS_FILE) else 0
+        if m1 > 0:
+            try:
+                last_updated = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(m1))
+            except Exception:
+                pass
+
+    popular_last_updated = ""
+    m_pop = os.path.getmtime(LISTS_FILE) if os.path.exists(LISTS_FILE) else 0
+    if m_pop > 0:
         try:
-            mtime = os.path.getmtime(POTENTIAL_STOCKS_FILE)
-            last_updated = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(mtime))
+            popular_last_updated = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(m_pop))
         except Exception:
             pass
             
@@ -3428,7 +3580,8 @@ def get_scan_status():
         "active": all_market_scan_active,
         "progress": all_market_scan_progress,
         "total": total_count,
-        "last_updated": last_updated
+        "last_updated": last_updated,
+        "popular_last_updated": popular_last_updated
     }
 
 @app.post("/api/stocks/refresh_popular")
@@ -3686,30 +3839,18 @@ def import_text_us_stocks(req: ImportTextRequest):
 # Lists Sync Endpoints (Cross-device stock list sync)
 # -------------------------------------------------------
 def read_monitor_list():
-    if not os.path.exists(MONITOR_FILE):
-        return []
-    try:
-        with open(MONITOR_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return []
+    data = load_json_state("monitor_list", MONITOR_FILE, [])
+    return data if isinstance(data, list) else []
 
 def write_monitor_list(data: list):
-    with open(MONITOR_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    save_json_state("monitor_list", MONITOR_FILE, data)
 
 def read_trailing_list():
-    if not os.path.exists(TRAILING_FILE):
-        return []
-    try:
-        with open(TRAILING_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return []
+    data = load_json_state("trailing_list", TRAILING_FILE, [])
+    return data if isinstance(data, list) else []
 
 def write_trailing_list(data: list):
-    with open(TRAILING_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    save_json_state("trailing_list", TRAILING_FILE, data)
 
 def normalize_order_names(items: list):
     for item in items:
@@ -4003,7 +4144,21 @@ def cancel_order_endpoint(code: str):
         sync_connector_lists()
         return {"success": True, "message": "cancelled"}
     else:
-        raise HTTPException(status_code=404, detail=f"?曆??唬誨??{code} 銝??銝剔?隞餃?")
+        raise HTTPException(status_code=404, detail=f"找不到股票代號 {code} 或其不在監控中")
+
+@app.post("/api/sinopac/orders/reorder")
+def reorder_orders_endpoint(req: ReorderOrdersRequest):
+    connector = SinoPacConnector.get_instance()
+    order_map = {o.get("order_id"): o for o in connector.orders}
+    new_orders = []
+    for oid in req.order_ids:
+        if oid in order_map:
+            new_orders.append(order_map[oid])
+            del order_map[oid]
+    new_orders.extend(order_map.values())
+    connector.orders = new_orders
+    sync_connector_lists()
+    return {"success": True, "message": "orders reordered"}
 
 @app.delete("/api/sinopac/orders/{order_id}")
 def delete_order_endpoint(order_id: str):
@@ -4297,6 +4452,11 @@ def get_stock_quote(code: str):
     # Caching check
     now = time.time()
     market_open = is_us_market_open() if is_us else is_tw_market_open()
+
+    if market_open:
+        cached = single_quote_cache.get(code_upper)
+        if cached and (now - cached.get("checked_at", 0.0) < 12):
+            return cached["data"]
     
     if not market_open:
         # Check cache
@@ -4397,6 +4557,8 @@ def get_stock_quote(code: str):
         df = ticker.history(period="2d", auto_adjust=False)
         if not df.empty:
             df = df.dropna(subset=["Open", "Close"])
+            if not is_us and "Volume" in df.columns:
+                df = df[df["Volume"] > 0]
         if df.empty and not is_us:
             # Try TWO if TW fails
             symbol = f"{code}.TWO"
@@ -4404,6 +4566,8 @@ def get_stock_quote(code: str):
             df = ticker.history(period="2d", auto_adjust=False)
             if not df.empty:
                 df = df.dropna(subset=["Open", "Close"])
+                if "Volume" in df.columns:
+                    df = df[df["Volume"] > 0]
                 
         if df.empty:
             raise Exception("No quote data found for symbol")
@@ -4488,17 +4652,42 @@ def get_stock_chart_data(code: str, force: bool = False):
             return cached["data"]
     try:
         ticker = yf.Ticker(symbol)
-        official_quote = None if is_us else fetch_twse_realtime_quotes([stock]).get(str(code).upper())
-        
-        # Fetch intraday, daily, and hourly history in parallel to speed up loading
-        with ThreadPoolExecutor(max_workers=3) as executor:
+
+        # Fetch quote, intraday, daily, hourly, institutional, and major holder data in parallel
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            future_quote = None if is_us else executor.submit(fetch_twse_realtime_quotes, [stock])
             future_intra = executor.submit(ticker.history, period="5d", interval="1m")
             future_daily = executor.submit(ticker.history, period="6mo", interval="1d", auto_adjust=False)
             future_hourly = executor.submit(ticker.history, period="2mo", interval="60m", auto_adjust=False)
-            
+            future_inst = None if is_us else executor.submit(fetch_institutional_data, symbol)
+            future_major = None if is_us else executor.submit(fetch_major_holder_data, symbol)
+
             df_intra = future_intra.result()
             df_daily = future_daily.result()
+            if not is_us and not df_daily.empty and "Volume" in df_daily.columns:
+                df_daily = df_daily[df_daily["Volume"] > 0]
             df_hourly = future_hourly.result()
+
+            official_quote = None
+            if future_quote is not None:
+                try:
+                    official_quote = future_quote.result(timeout=6).get(str(code).upper())
+                except Exception:
+                    official_quote = None
+
+            inst_data = []
+            if future_inst is not None:
+                try:
+                    inst_data = future_inst.result(timeout=8)
+                except Exception:
+                    inst_data = []
+
+            major_holder_data = []
+            if future_major is not None:
+                try:
+                    major_holder_data = future_major.result(timeout=8)
+                except Exception:
+                    major_holder_data = []
             
         if not df_intra.empty:
             df_intra = df_intra.dropna(subset=["Close"])
@@ -4553,8 +4742,9 @@ def get_stock_chart_data(code: str, force: bool = False):
             
             today_str = now_tw.strftime("%Y-%m-%d")
             is_tw_trading_active = now_tw.weekday() < 5 and (now_tw.time() >= datetime.time(9, 0))
+            is_before_open = now_tw.weekday() < 5 and (now_tw.time() < datetime.time(9, 0))
             quote_is_today = False
-            if official_quote and official_quote.get("price") is not None:
+            if official_quote and official_quote.get("price") is not None and not is_before_open:
                 quote_date = str(official_quote.get("date") or "")
                 if len(quote_date) == 8:
                     quote_date_str = f"{quote_date[:4]}-{quote_date[4:6]}-{quote_date[6:8]}"
@@ -4627,6 +4817,12 @@ def get_stock_chart_data(code: str, force: bool = False):
         df_daily, split_events = normalize_unreported_split(df_daily, code if not is_us else None)
         if not df_daily.empty:
             df_daily = df_daily.dropna(subset=["Open", "High", "Low", "Close"])
+            
+            # During pre-market matching, remove Yahoo's today candle if it exists
+            if not is_us:
+                has_today_data = df_daily.index[-1].date() == now_tw.date()
+                if has_today_data and is_before_open:
+                    df_daily = df_daily.iloc[:-1]
 
         # Ensure today/recent trading day's daily bar is present in df_daily
         if not df_daily.empty and latest_date:
@@ -4892,9 +5088,7 @@ def get_stock_chart_data(code: str, force: bool = False):
                     "sma60": float(row["SMA60"]) if not pd.isna(row["SMA60"]) else None
                 })
                 
-        # 4. Institutional (Foreign Investor net buy/sell)
-        inst_data = [] if is_us else fetch_institutional_data(symbol)
-        major_holder_data = [] if is_us else fetch_major_holder_data(symbol)
+        # 4. Institutional (Foreign Investor net buy/sell) - already fetched in parallel above
         if not df_daily.empty:
             df_daily_copy = df_daily.copy()
             df_daily_copy['date_str'] = df_daily_copy.index.map(lambda x: x.strftime("%Y-%m-%d"))
@@ -4936,7 +5130,7 @@ def get_stock_chart_data(code: str, force: bool = False):
         }
         return response_data
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"?脣??”?豢?憭望?: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"取得圖表數據失敗: {str(e)}")
 
 # Mount static files to serve the frontend directly from FastAPI
 frontend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend"))
@@ -4951,7 +5145,6 @@ def startup_event():
     load_potential_stocks()
     load_potential_us_stocks()
     sync_connector_lists()
-    run_all_market_scan()
     import threading
     threading.Thread(target=load_all_us_stocks_cache, daemon=True).start()
 

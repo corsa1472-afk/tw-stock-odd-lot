@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.html
+active_disposition_details.txt
+calc_inputs.txt
+index_*.txt
+walkthrough.txt
+inspect_*.py
+test_*.py
+debug_*.py
+get_ranking_links.py
+main.py.fix_*.py
+data/tw_analysis_cache.json
+data/us_analysis_cache.json
